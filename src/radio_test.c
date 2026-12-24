@@ -52,7 +52,17 @@ int main(void) {
     check(48000,1024,2048,16,.75f,2048-256,256,0);
     check(24000,1024,2048,16,.75f,2048-128,256,0);
     check(96000,1024,3072,16,.75f,3072-512,256,0);
+    // A delayed full block can still end within 256 source frames of origin.
+    check(32000,85,256,16,0,85,256,0);
+    check(32000,85,256,11,0,85,256,0);
+    for(unsigned end=171;end<=257;end++)
+        check(32000,end-171,end,16,.75f,end-171,256,0);
+    check(24000,64,192,16,.5f,64,256,0);
+    check(32000,1,170,16,.75f,0,255,1);
+    // Even a single missed tick can advance by more than one source block.
+    check(32000,85,341,12,.75f,341-171,256,0);
     // Just inside the continuity tolerance, but too far to trust the phase.
+    check(32000,1024,1197,11,.75f,1197-171,256,0);
     check(32000,1024,1281,11,.75f,1281-171,256,0);
     // Measured positions retain fractional phase and partial-block placement.
     check(32000,1024,1195,11,.5f,1024.5,256,0);

@@ -21,9 +21,9 @@ Discovery runs at startup only, in the directory containing the index. It probes
 
 `tv_patch_<digits>.pak` and `.pack` are counted and logged separately by name, never routed to the voice mixer. The ABI test checks the four-file layout including a sparse file named `tv_patch_001.pak` with a deliberately matching voice prefix. This is a namespace isolation and discovery test only, not a TV asset, parser or playback test.
 
-## Radio timing (0.2.3)
+## Radio timing (0.2.4)
 
-`make SDK="$sdk" test-radio` needs no voice packs, index or running game. It runs `mix()` on a prefilled linear decoder ring and checks every output position at 24, 32, 48 and 96 kHz, stale phase, repeated calls, partial blocks and uninterrupted playback. `make test` includes this and an additional check of the compiled plugin: `host_test` simulates missed calls and compares the 256 resumed outputs against a 1:1 reference from the same decoded mono stream. The latter requires the private fixtures above. Neither test runs the actual game.
+`make SDK="$sdk" test-radio` needs no voice packs, index or running game. It runs `mix()` on a prefilled linear decoder ring and checks every output position at 24, 32, 48 and 96 kHz, stale phase, repeated calls, partial blocks and uninterrupted playback. In particular it checks delayed 32 kHz blocks ending at positions 171 through 257, including the 85 → 256 regression, and a one-tick omission with an excessive source advance. `make test` includes this and an additional check of the compiled plugin: `host_test` simulates missed calls and compares the 256 resumed outputs against a 1:1 reference from the same decoded mono stream. The latter requires the private fixtures above. Neither test runs the actual game.
 
 ## MGVDub update (0.2.2)
 

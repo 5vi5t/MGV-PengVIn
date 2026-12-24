@@ -171,19 +171,24 @@ int main(int argc,char **argv) {
     float ref[256];
     put(wp+0xbc,48000,2);drive(1,36000,201);
     memcpy(ref,slots[1],sizeof ref);
-    drive(1,35488,202);
-    put(wp+0xbc,32000,2);drive(1,36000,206);
-    assert(writes==old+203);
-    float peak=0;
-    for(unsigned j=0;j<256;j++) {
-        unsigned k=256-171+j*2/3;
-        float expected=ref[k];
-        if(j*2%3) expected+=(ref[k+1]-ref[k])*(j*2%3)/3.f;
-        assert(fabsf(slots[1][j]-expected)<.00002f);
-        peak=fmaxf(peak,fabsf(expected));
+    put(wp+0xbc,32000,2);
+    // Long pause, then a 256-frame jump with just one missed tick.
+    const unsigned gaps[][3]={{35488,202,206},{35744,207,209}};
+    for(unsigned n=0;n<2;n++) {
+        drive(1,gaps[n][0],gaps[n][1]);
+        drive(1,36000,gaps[n][2]);
+        assert(writes==old+203+2*n);
+        float peak=0;
+        for(unsigned j=0;j<256;j++) {
+            unsigned k=256-171+j*2/3;
+            float expected=ref[k];
+            if(j*2%3) expected+=(ref[k+1]-ref[k])*(j*2%3)/3.f;
+            assert(fabsf(slots[1][j]-expected)<.00002f);
+            peak=fmaxf(peak,fabsf(expected));
+        }
+        assert(peak>.0001f);
     }
-    assert(peak>.0001f);
-    puts("ABI host: 32 kHz radio after gap matches decoded reference");
+    puts("ABI host: 32 kHz radio after short and long gaps matches decoded reference");
     if(argc==3) {
         // 48 kHz mono, unity speech gain. Distinct test IDs, repeated getter and partial tail.
         for(unsigned id=4;id<=9;id++) {
