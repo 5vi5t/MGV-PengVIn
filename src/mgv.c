@@ -1,0 +1,449 @@
+#define _GNU_SOURCE
+#include "pengvin_mod.h"
+#include "voice.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <limits.h>
+#include <math.h>
+
+// Only the title build described in PengVIn contract/benchmark-geometry.md.
+enum { VT=0x65f4e20, GETTER=0x43a91f0, POOL=0xa923120, AUDIO=0xa924088, N=64 };
+static const uint8_t getter[]={0x0f,0xb7,0x81,0xaa,0,0,0,0xc3};
+static const pengvin_host_api_t *host;
+static Library lib;
+static pthread_rwlock_t life=PTHREAD_RWLOCK_INITIALIZER;
+static pthread_mutex_t cache=PTHREAD_MUTEX_INITIALIZER;
+static _Atomic float gain_en=0, gain_ru=1.5f;
+static _Atomic uint64_t hits,mixes,errors,lookups;
+// Staged slot is a Win64 virtual method, NOT a SysV PengVIn hook callback.
+typedef uint32_t (__attribute__((ms_abi)) *Getter)(uintptr_t);
+static uint32_t __attribute__((ms_abi)) wave_get(uintptr_t player);
+static Getter original_get;
+enum { SLOT=VT+27*8, DEFAULT_SLOTS=4096, SLOT_BYTES=256*sizeof(float) };
+static _Atomic uintptr_t checked_buffer, failed_buffer;
+static _Atomic unsigned pool_word;
+static _Atomic uint64_t calls, busy, bad_player, inactive, bad_channels, bad_source,
+    other_codec, zero_cursor, bad_data, bad_pool, fallback, bad_slot, bad_rate,
+    eligible, read_errors, write_errors, span_fail;
+static uint64_t lru;
+static bool ready;
+
+typedef struct {
+    uintptr_t data;
+    uint64_t prefix;
+    uint32_t length, origin, total, channels;
+} Identity;
+typedef struct {
+    Identity id;
+    uint32_t cursor,tick,origin;
+    float frac;
+    const Entry *entry;
+} Playback;
+typedef struct {
+    uintptr_t player;
+    uint64_t used;
+    bool busy;
+    Playback play;
+    Stream stream;
+    uint8_t scratch[16384];
+} Track;
+static Track tracks[N];
+
+static void logmsg(unsigned level,const char *s) {
+    host->log(host->ctx,level,(pengvin_utf8_t){(const uint8_t*)s,strlen(s)});
+}
+static void tv_stats(void);
+static void stats(void) {
+    tv_stats();
+    // Snapshot on the frame thread only, never format strings in the audio path.
+    uintptr_t slot=0;
+    bool active=host->memory.read(host->title_base+SLOT,(uint8_t*)&slot,sizeof slot) &&
+                slot==(uintptr_t)wave_get;
+    char s[640];
+    snprintf(s,sizeof s,"MGV 0.2.2: vt27=%s calls=%lu eligible=%lu pool_word=%u fallback=%lu span_fail=%lu gain_en=%.2f gain_ru=%.2f",
+        active?"active":"missing",calls,eligible,pool_word,fallback,span_fail,(double)gain_en,(double)gain_ru);
+    logmsg(active?PENGVIN_LOG_INFO:PENGVIN_LOG_WARN,s);
+    snprintf(s,sizeof s,"MGV skips: player=%lu inactive=%lu channels=%lu source=%lu codec=%lu cursor=%lu data=%lu pool=%lu slot=%lu rate=%lu busy=%lu read_errors=%lu write_errors=%lu",
+        bad_player,inactive,bad_channels,bad_source,other_codec,zero_cursor,bad_data,bad_pool,
+        bad_slot,bad_rate,busy,read_errors,write_errors);
+    logmsg(PENGVIN_LOG_INFO,s);
+    snprintf(s,sizeof s,"MGV: lookups=%lu matches=%lu mixed_blocks=%lu stream_errors=%lu",
+        atomic_load(&lookups),atomic_load(&hits),atomic_load(&mixes),atomic_load(&errors));
+    logmsg(PENGVIN_LOG_INFO,s);
+}
+static bool read_at(uintptr_t addr,void *dst,size_t n) {
+    return addr>=65536 && addr<=INTPTR_MAX-n && host->memory.read(addr,dst,n);
+}
+#define READ(a,v) read_at((a),&(v),sizeof(v))
+#define FIELD(name,type) static type name(const uint8_t *p){type v; memcpy(&v,p,sizeof v); return v;}
+FIELD(u16,uint16_t)
+FIELD(u32,uint32_t)
+FIELD(ptr,uintptr_t)
+FIELD(f32,float)
+
+#include "tv.h"
+
+// Only the LRU metadata is shared. No lock on another player's decode or I/O.
+static Track *claim(uintptr_t player) {
+    pthread_mutex_lock(&cache);
+    Track *t=NULL;
+    for(int i=0;i<N;i++) {
+        Track *p=tracks+i;
+        if(p->player==player) {t=p->busy?NULL:p;break;}
+        if(!p->busy && (!t || p->used<t->used)) t=p;
+    }
+    if(t) {
+        if(t->player!=player) {t->play=(Playback){0};t->stream.entry=NULL;}
+        t->player=player; t->busy=true; t->used=++lru;
+    }
+    pthread_mutex_unlock(&cache);
+    return t;
+}
+static void unclaim(Track *t) {
+    pthread_mutex_lock(&cache); t->busy=false; pthread_mutex_unlock(&cache);
+}
+static uint64_t audio_id(Track *t,uintptr_t addr,uint32_t length) {
+    uint64_t h=GOLD^length;
+    while(length) {
+        unsigned n=length>sizeof t->scratch?sizeof t->scratch:length;
+        if(!read_at(addr,t->scratch,n)) {read_errors++;return 0;}
+        h=update_id(h,t->scratch,n); addr+=n; length-=n;
+    }
+    return finish_id(h);
+}
+static bool same(Identity a,Identity b) {
+    return a.data==b.data && a.prefix==b.prefix && a.origin==b.origin && a.length==b.length &&
+        a.channels==b.channels && a.total==b.total;
+}
+static uint32_t origin(const Entry *e,Identity id) {
+    return e->flags&2 ? e->rate_or_block*960u : id.origin;
+}
+static bool fits(const Entry *e,unsigned ch) {
+    return available(&lib,e) && (ch==2 ? e->channels==4 : e->channels!=4);
+}
+// Block IDs for long recordings can name a neighbouring segment. Only walk
+// an indexed link if its time window actually covers the requested position.
+static const Entry *neighbour(const Entry *e,Identity id,uint32_t pos) {
+    if(!e || !(e->flags&2)) return NULL;
+    uint64_t key=e->key, tag=pos<origin(e,id)?PREV_ID:NEXT_ID;
+    for(int n=0;n<3;n++) {
+        key=finish_id(key^tag);
+        const Entry *p=lookup(&lib,key);
+        if(!fits(p,id.channels) || !(p->flags&2)) continue;
+        uint32_t base=origin(p,id);
+        if(pos>=base && pos-base<p->samples) return p;
+    }
+    return NULL;
+}
+static const Entry *resolve(Track *t,Identity id,uint32_t start) {
+    lookups++;
+    uint64_t k=audio_id(t,id.data,id.length);
+    if(!k) return NULL;
+    const Entry *e=lookup(&lib,k);
+    if(!fits(e,id.channels) && id.length>2048 && !id.origin && id.channels==1) {
+        k=audio_id(t,id.data,2048);
+        e=k?lookup(&lib,k):NULL;
+        if(e && e->channels!=1) return NULL;
+    }
+    if(!fits(e,id.channels)) return NULL;
+    if(start<origin(e,id) || start-origin(e,id)>=e->samples) {
+        const Entry *p=neighbour(e,id,start);
+        if(p) e=p;
+    }
+    hits++; return e;
+}
+static float clip(float x) {return x>1.f?1.f:x< -1.f?-1.f:x;}
+static float interp(const Stream *s,unsigned ch,uint32_t i,float f) {
+    float a=sample(s,i,ch);
+    return f>0 && i+1<s->entry->samples ? a+(sample(s,i+1,ch)-a)*f : a;
+}
+static void mix(Track *t,Identity id,uint32_t cursor,uint32_t tick,float rate,float frac,
+                bool tail,const uintptr_t slots[2]) {
+    Playback *p=&t->play;
+    bool match=same(id,p->id);
+    if(match && cursor==p->cursor) return; // same getter queried more than once
+    uint32_t max=(uint32_t)(rate*256)+2; if(max<256) max=256;
+    bool continuous=p->id.data && cursor>p->cursor && cursor-p->cursor<=max+2 && tick-p->tick<=2;
+    uint32_t from=continuous?p->cursor:id.origin;
+    if(from>=cursor || cursor-from>max) from=cursor>max?cursor-max:0;
+    unsigned delta=cursor-from;
+    unsigned count=256, offset=0;
+    float phase=continuous && p->frac>=0 && p->frac<2?p->frac:0;
+    if(!continuous || (rate==1 && delta<256)) {
+        count=(unsigned)(delta/rate+.5f);
+        if(!count) count=1;
+        if(count>256) count=256;
+        if(!continuous || tail) offset=256-count;
+    }
+    if(fabsf(rate*count+phase-delta)>2) {phase=0;rate=(float)delta/count;}
+    if(!match || cursor<p->cursor) {
+        // A streamed mono line may span several consecutive source blocks.
+        bool follow=continuous && p->entry && p->entry->channels==1 && id.channels==1 &&
+            id.total && id.total==p->id.total && id.origin>p->id.origin &&
+            from>=p->origin && from-p->origin<p->entry->samples && from<id.total;
+        if(!follow) {
+            p->entry=resolve(t,id,from);
+            if(p->entry) p->origin=origin(p->entry,id);
+        }
+        p->id=id;
+    }
+    p->cursor=cursor;p->tick=tick;p->frac=frac;
+    const Entry *e=p->entry;
+    if(!e) return;
+    if(from>=p->origin && from-p->origin>=e->samples) {
+        e=neighbour(e,id,from);
+        if(!e) return;
+        p->entry=e;p->origin=origin(e,id);
+    }
+    if(cursor<=p->origin) return;
+    // Work in relative positions to retain precision for long radio tracks.
+    double start=(double)from-p->origin+phase;
+    unsigned a=0,b=count;
+    while(a<b && start+a*rate<0) a++;
+    while(b>a && start+(b-1)*rate>=e->samples) b--;
+    if(a>=b) return;
+    uint32_t first=(uint32_t)(start+a*rate),last=(uint32_t)(start+(b-1)*rate);
+    if(last+1<e->samples) last++;
+    if(!prepare(&t->stream,&lib,e,first,last)) {errors++;p->entry=NULL;return;}
+    float pcm[2][256], original[256];
+    for(unsigned c=0;c<id.channels;c++) if(!READ(slots[c],pcm[c])) {read_errors++;return;}
+    if(id.channels==2) memcpy(original,pcm[0],sizeof original);
+    float en=atomic_load(&gain_en),ru=atomic_load(&gain_ru);
+    if(e->pack==2) ru*=1.15f;
+    for(unsigned j=a;j<b;j++) {
+        double at=start+j*rate;
+        uint32_t i=(uint32_t)at;
+        float f=(float)(at-i);
+        for(unsigned c=0;c<id.channels;c++) {
+            float bg=e->channels==1?0:interp(&t->stream,c,i,f);
+            unsigned speech=e->channels==1?0:c+id.channels;
+            float v=interp(&t->stream,speech,i,f);
+            float *x=&pcm[c][j+offset];
+            *x=clip(*x*en+bg*(1-en)+v*ru);
+        }
+    }
+    for(unsigned c=0;c<id.channels;c++) {
+        if(!host->memory.write(slots[c]+4*(offset+a),(const uint8_t*)&pcm[c][offset+a],4*(b-a))) {
+            write_errors++;
+            if(c) host->memory.write(slots[0],(const uint8_t*)original,sizeof original);
+            return;
+        }
+    }
+    mixes++;
+}
+// The reference player uses [1024,32768] or a 4096-slot ceiling. The
+// first word is not a reliable capacity on every pool. In the latter
+// case require readable backing for the entire default span once per
+// buffer; each actual PCM transfer is still a guarded host read/write.
+static bool outputs(uintptr_t base,const uint8_t *w,unsigned ch,uintptr_t slots[2],uint32_t *tick) {
+    uintptr_t pool,ag,buf;
+    uint32_t n;
+    if(!READ(base+POOL,pool) || pool<65536 || pool>(uintptr_t)INTPTR_MAX-48 ||
+       !READ(pool,n) || !READ(pool+40,buf) || buf<65536 ||
+       buf>(uintptr_t)INTPTR_MAX-32768*SLOT_BYTES || buf%4 ||
+       !READ(base+AUDIO,ag) || ag<65536 || ag>(uintptr_t)INTPTR_MAX-0x1550 ||
+       !READ(ag+0x1548,*tick)) {bad_pool++;return false;}
+    atomic_store_explicit(&pool_word,n,memory_order_relaxed);
+    bool use_default=n<1024 || n>32768;
+    if(use_default) {n=DEFAULT_SLOTS;fallback++;}
+    for(unsigned i=0;i<ch;i++) {
+        unsigned k=u16(w+8+i*2);
+        if(k>=n) {bad_slot++;return false;}
+        slots[i]=buf+SLOT_BYTES*k;
+    }
+    if(ch==2 && slots[0]==slots[1]) {bad_slot++;return false;}
+    if(use_default && atomic_load(&checked_buffer)!=buf) {
+        // Do not probe 4 MiB repeatedly in the audio thread on a bad map.
+        if(atomic_load(&failed_buffer)==buf) {bad_pool++;return false;}
+        if(!host->memory.is_readable || !host->memory.is_readable(buf,DEFAULT_SLOTS*SLOT_BYTES)) {
+            atomic_store(&failed_buffer,buf);
+            span_fail++;bad_pool++;return false;
+        }
+        atomic_store(&checked_buffer,buf);
+    }
+    return true;
+}
+static void process(uintptr_t player) {
+    uint8_t w[0x118],src[0x58];
+    uintptr_t base=host->title_base;
+    if(!READ(player,w)) {bad_player++;return;}
+    // Also allow a copied WavePlayer table, but only if both known slots agree.
+    uintptr_t vt=ptr(w),first,method;
+    if(vt!=base+VT && (vt%8 || vt>(uintptr_t)INTPTR_MAX-28*8 || !READ(vt,first) ||
+       first!=base+0x34eb0 || !READ(vt+27*8,method) || method!=(uintptr_t)wave_get)) {
+        bad_player++;return;
+    }
+    if(!(u32(w+0xc0)&~2u) || (u32(w+0x114)&0x1000000)) {inactive++;return;}
+    unsigned ch=u16(w+0x78);
+    if(ch!=1 && ch!=2) {bad_channels++;return;}
+    uintptr_t source=ptr(w+0x60);
+    if(source%8 || !READ(source,src)) {bad_source++;return;}
+    if(u32(src+8)!=11) {other_codec++;return;}
+    Identity id={.data=ptr(src+0x18),.length=u32(src+0x34),.origin=u32(src+0x54)/ch,
+                 .total=u32(w+0xdc)/ch,.channels=ch};
+    uint32_t cursor=u32(w+0xac)/ch;
+    if(!cursor) {zero_cursor++;return;}
+    if(id.length<8 || id.length>0x4000000 || id.data>(uintptr_t)INTPTR_MAX-id.length ||
+       !READ(id.data,id.prefix)) {bad_data++;return;}
+    uintptr_t slots[2]={0};
+    uint32_t tick;
+    if(!outputs(base,w,ch,slots,&tick)) return;
+    unsigned hz=u16(w+0xbc);
+    if(hz<8000) hz=u32(src+12);
+    if(hz<8000 || hz>96000) hz=48000;
+    float f=f32(w+0xb4),g=f32(w+0xb8),rate=hz/48000.f;
+    if(f>.05f && f<8 && g>.05f && g<8) rate*=f*g;
+    if(rate>4) rate=4;
+    if(rate<.01f) {bad_rate++;return;}
+    Track *t=claim(player);
+    if(!t) {busy++;return;}
+    eligible++;
+    mix(t,id,cursor,tick,rate,f32(w+0xb0),w[0x114]!=0,slots);
+    unclaim(t);
+}
+// Preserve the result of the original getter even when mixing is disabled.
+// Staged changes stay resident through shutdown; keep original_get valid.
+static uint32_t __attribute__((ms_abi)) wave_get(uintptr_t player) {
+    calls++;
+    if(player<65536 || player>(uintptr_t)INTPTR_MAX-0x118 || player%8) {bad_player++;return 0;}
+    uint32_t result=original_get(player);
+    if(pthread_rwlock_tryrdlock(&life)) {busy++;return result;}
+    if(ready) process(player);
+    pthread_rwlock_unlock(&life);
+    return result;
+}
+static void tick(uintptr_t user,uint32_t frame,double dt,bool player) {
+    (void)user;(void)dt;(void)player;
+    if(frame%60==0) atomic_store(&failed_buffer,0);
+    if(frame%600 || pthread_rwlock_tryrdlock(&life)) return;
+    if(ready) stats();
+    pthread_rwlock_unlock(&life);
+}
+static void cleanup(void) {
+    ready=false;
+    tv_cleanup();
+    for(int i=0;i<N;i++) {free(tracks[i].stream.opus);tracks[i]=(Track){0};}
+    release(&lib);host=NULL;
+}
+static void shutdown_mod(uintptr_t user) {
+    (void)user;
+    pthread_rwlock_wrlock(&life);
+    if(ready) {stats();cleanup();}
+    pthread_rwlock_unlock(&life);
+}
+static void volume(uintptr_t ru,uint32_t id,double value) {
+    (void)id;
+    if(value>=0 && value<=(ru?3:1)) atomic_store(ru?&gain_ru:&gain_en,(float)value);
+}
+#define LIT PENGVIN_UTF8_LIT
+static void settings(void) {
+    atomic_store(&gain_en,0);atomic_store(&gain_ru,1.5f);
+    const pengvin_config_api_t *c=&host->config;
+    if(!c->register_float || !c->get_float) return;
+    unsigned en=c->register_float(c->ctx,LIT("gain_en"),LIT("Оригинал"),LIT("Доля оригинальной речи"),0,0,1,.05,volume,0);
+    unsigned ru=c->register_float(c->ctx,LIT("gain_ru"),LIT("Русская речь"),LIT("Усиление дорожки MGV"),1.5,0,3,.05,volume,1);
+    if(en) volume(0,en,c->get_float(c->ctx,en));
+    if(ru) volume(1,ru,c->get_float(c->ctx,ru));
+}
+static void pack_notice(const char *name,uint64_t size,const char *status) {
+    char line[NAME_MAX+128];
+    snprintf(line,sizeof line,"MGV: %s bytes=%lu file=%s",status,size,name);
+    for(char *c=line;*c;c++) if((unsigned char)*c<32) *c='?';
+    logmsg(PENGVIN_LOG_INFO,line);
+}
+static int directory(pengvin_utf8_t dir,const char *suffix) {
+    char path[PATH_MAX];
+    if(!dir.len || !dir.data || dir.len>=sizeof path-strlen(suffix) || memchr(dir.data,0,dir.len)) return -1;
+    memcpy(path,dir.data,dir.len); strcpy(path+dir.len,suffix);
+    return open(path,O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+}
+static bool locate(pengvin_utf8_t dir,const char *suffix) {
+    int fd=directory(dir,suffix);
+    if(fd<0) return false;
+    bool ok=load(&lib,fd,pack_notice);
+    // As in 0.1.1, a patch-only leftover must not hide a complete set in
+    // a later directory. A new index need not actually reference pack 0.
+    if(ok && lib.packs[0].fd<0) {
+        for(uint32_t i=0;i<lib.count;i++) if(!lib.rows[i].pack) {
+            logmsg(PENGVIN_LOG_WARN,lib.packs[0].ambiguous ?
+                "MGV1: pack=0 ambiguous; skipping directory" :
+                "MGV1: pack=0 missing or unmatched; skipping directory");
+            release(&lib);ok=false;break;
+        }
+    }
+    if(ok) tv_load(fd);
+    close(fd);
+    return ok;
+}
+static bool init(pengvin_mod_callbacks_t *cb) {
+    uintptr_t base=host->title_base,v0,v27;
+    uint8_t code[sizeof getter];
+    if(host->title_timestamp!=0x6af783d4 || host->title_image_size!=0xb06d000 || !base ||
+       base>(uintptr_t)INTPTR_MAX-host->title_image_size || !READ(base+VT,v0) || v0!=base+0x34eb0 ||
+       !READ(base+SLOT,v27) || v27!=base+GETTER || !READ(v27,code) || memcmp(code,getter,sizeof code)) {
+        logmsg(PENGVIN_LOG_ERROR,"Unsupported title build or WavePlayer layout; original audio retained");return false;
+    }
+    if(!locate(host->mod_dir,"") && !locate(host->mod_dir,"/mgv_voice") && !locate(host->data_dir,"") &&
+       !(host->size>=offsetof(pengvin_host_api_t,session) && locate(host->title_dir,"/mgv_voice"))) {
+        logmsg(PENGVIN_LOG_ERROR,"Need MGV1 voices.idx and unambiguous matching .pak/.pack files in one directory; see README");return false;
+    }
+    uint32_t usable[PACKS]={0},missing=0,unsupported=0;
+    bool referenced[PACKS]={0};
+    for(uint32_t i=0;i<lib.count;i++) {
+        const Entry *e=&lib.rows[i];
+        referenced[e->pack]=true;
+        if(available(&lib,e)) usable[e->pack]++;
+        else {
+            missing++;
+            if(!supported(e)) unsupported++;
+        }
+    }
+    char line[NAME_MAX+128];
+    unsigned loaded=0;
+    for(int i=0;i<PACKS;i++) if(referenced[i]) {
+        const Pack *p=&lib.packs[i];
+        if(p->fd>=0) {
+            loaded++;
+            snprintf(line,sizeof line,"MGV1: pack=%d usable=%u file=%s",i,usable[i],p->name);
+            for(char *c=line;*c;c++) if((unsigned char)*c<32) *c='?';
+        } else {
+            snprintf(line,sizeof line,"MGV1: pack=%d %s",i,p->ambiguous?"ambiguous":"missing or unmatched");
+        }
+        logmsg(p->fd>=0?PENGVIN_LOG_INFO:PENGVIN_LOG_WARN,line);
+    }
+    snprintf(line,sizeof line,"MGV1: usable rows base=%u patch_001=%u patch_002=%u unavailable=%u packs=%u detected=%u tv=%u unsupported=%u",
+        usable[0],usable[1],usable[2],missing,loaded,lib.detected,lib.tv,unsupported);
+    logmsg(missing?PENGVIN_LOG_WARN:PENGVIN_LOG_INFO,line);
+    if(missing==lib.count) {cleanup();return false;}
+    for(int i=0;i<N;i++) if(!allocate_stream(&tracks[i].stream)) {cleanup();return false;}
+    settings();
+    original_get=(Getter)v27;
+    uintptr_t hook=(uintptr_t)wave_get;
+    if(!host->hooks.stage_patch(host->hooks.ctx,base+SLOT,(const uint8_t*)&v27,
+                                (const uint8_t*)&hook,sizeof hook)) {
+        logmsg(PENGVIN_LOG_ERROR,"WavePlayer vt[27] patch refused");cleanup();return false;
+    }
+    calls=busy=bad_player=inactive=bad_channels=bad_source=other_codec=zero_cursor=0;
+    bad_data=bad_pool=fallback=bad_slot=bad_rate=eligible=read_errors=write_errors=0;
+    checked_buffer=failed_buffer=0;span_fail=0;pool_word=0;
+    // A standalone TV pack can stay in the game folder even if voices.idx
+    // was linked into the mod folder. Never combine competing TV sets.
+    if(!tv.count && host->size>=offsetof(pengvin_host_api_t,session)) {
+        int fd=directory(host->title_dir,"/mgv_voice");
+        if(fd>=0) {tv_load(fd);close(fd);}
+    }
+    tv_stage();
+    hits=mixes=errors=lookups=0;
+    cb->shutdown=shutdown_mod;cb->tick=tick;ready=true;
+    logmsg(PENGVIN_LOG_INFO,"MGV 0.2.2: WavePlayer vt[27] staged; Opus 1/2/4 channels");return true;
+}
+__attribute__((visibility("default")))
+bool pengvin_mod_entry(const pengvin_host_api_t *h,pengvin_mod_callbacks_t *cb) {
+    if(!h || !cb || h->abi_version!=PENGVIN_MOD_ABI_VERSION || h->size<offsetof(pengvin_host_api_t,actions_ext) ||
+       cb->size<sizeof *cb || !h->log || !h->memory.read || !h->memory.write || !h->hooks.stage_patch) return false;
+    pthread_rwlock_wrlock(&life);
+    bool ok=false;
+    if(!ready) {host=h;ok=init(cb);if(!ok) host=NULL;}
+    pthread_rwlock_unlock(&life);return ok;
+}
