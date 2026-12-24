@@ -1,0 +1,62 @@
+// Exercise the real mixer with a prefilled decoder ring; no game data required.
+#include "mgv.c"
+#include <assert.h>
+
+static float out[256];
+static unsigned writes;
+static bool read_slot(uintptr_t addr,uint8_t *dst,size_t n) {
+    assert(addr==(uintptr_t)out && n==sizeof out);
+    memcpy(dst,out,n);
+    return true;
+}
+static bool write_slot(uintptr_t addr,const uint8_t *src,size_t n) {
+    assert(addr>=(uintptr_t)out && addr+n<=(uintptr_t)(out+256));
+    memcpy((void *)addr,src,n);
+    writes++;
+    return true;
+}
+
+// A linear ramp makes the interpolated source position directly observable.
+static void check(unsigned hz,unsigned prev,unsigned cursor,unsigned tick,float frac,
+                  double first,unsigned count,unsigned offset) {
+    static Track t;
+    static const Entry e={.channels=1,.samples=4096};
+    Identity id={.data=1,.channels=1};
+    t.play=(Playback){.id=id,.cursor=prev,.tick=10,.entry=&e,.frac=frac};
+    t.stream.entry=&e;
+    t.stream.end=e.samples;
+    for(unsigned i=0;i<e.samples;i++) t.stream.pcm[i][0]=i;
+    for(unsigned j=0;j<256;j++) out[j]=-1;
+    uintptr_t slots[2]={(uintptr_t)out,0};
+    writes=0;
+    mix(&t,id,cursor,tick,hz/48000.f,0,false,slots);
+    assert(writes==1);
+    for(unsigned j=0;j<256;j++) {
+        double expected=j>=offset && j<offset+count ? first+(j-offset)*hz/48000. : -32768;
+        double got=out[j]*32768.;
+        if(fabs(got-expected)>.001 || !isfinite(got)) {
+            fprintf(stderr,"%u Hz, cursor %u, slot %u: expected source %.4f, got %.4f\n",
+                    hz,cursor,j,expected,got);
+            abort();
+        }
+    }
+    mix(&t,id,cursor,tick,hz/48000.f,0,false,slots);
+    assert(writes==1);
+}
+int main(void) {
+    const pengvin_host_api_t api={.memory={.read=read_slot,.write=write_slot}};
+    host=&api;
+    gain_ru=1;
+    // Missed ticks: recover one output block, not the continuity threshold.
+    check(32000,1024,2048,16,.75f,2048-171,256,0);
+    check(48000,1024,2048,16,.75f,2048-256,256,0);
+    check(24000,1024,2048,16,.75f,2048-128,256,0);
+    check(96000,1024,3072,16,.75f,3072-512,256,0);
+    // Just inside the continuity tolerance, but too far to trust the phase.
+    check(32000,1024,1281,11,.75f,1281-171,256,0);
+    // Measured positions retain fractional phase and partial-block placement.
+    check(32000,1024,1195,11,.5f,1024.5,256,0);
+    check(32000,1,80,16,0,0,120,136);
+    check(48000,1024,1152,11,0,1024,128,0);
+    puts("Radio: all output positions match; 32 kHz gap spans 171 source frames per 256 outputs");
+}

@@ -166,6 +166,24 @@ int main(int argc,char **argv) {
         for(int j=0;j<256;j++) {int16_t v=lrintf(slots[1][j]*32767);assert(fwrite(&v,2,1,f)==1);}
     }
     assert(!fclose(f));
+    // Capture a 1:1 reference from the same decoded mono stream. Skip three
+    // ticks, then check the whole recovered 32 kHz block, including its phase.
+    float ref[256];
+    put(wp+0xbc,48000,2);drive(1,36000,201);
+    memcpy(ref,slots[1],sizeof ref);
+    drive(1,35488,202);
+    put(wp+0xbc,32000,2);drive(1,36000,206);
+    assert(writes==old+203);
+    float peak=0;
+    for(unsigned j=0;j<256;j++) {
+        unsigned k=256-171+j*2/3;
+        float expected=ref[k];
+        if(j*2%3) expected+=(ref[k+1]-ref[k])*(j*2%3)/3.f;
+        assert(fabsf(slots[1][j]-expected)<.00002f);
+        peak=fmaxf(peak,fabsf(expected));
+    }
+    assert(peak>.0001f);
+    puts("ABI host: 32 kHz radio after gap matches decoded reference");
     if(argc==3) {
         // 48 kHz mono, unity speech gain. Distinct test IDs, repeated getter and partial tail.
         for(unsigned id=4;id<=9;id++) {

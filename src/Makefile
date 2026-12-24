@@ -21,7 +21,13 @@ discovery_test: discovery_test.c voice.h
 index_test: index_test.c voice.h
 	$(CC) $(COMMON) -Wno-unused-function -o $@ index_test.c $(LDLIBS)
 
-.PHONY: test test-discovery test-index
+radio_test: radio_test.c mgv.c voice.h tv.h tv_pack.h $(SDK)/pengvin_mod.h
+	$(CC) $(COMMON) -o $@ radio_test.c $(LDLIBS)
+
+.PHONY: test test-discovery test-index test-radio
+test-radio: radio_test
+	./radio_test
+
 INDEX ?= fixture/voices.idx
 test-index: index_test
 	./index_test "$(INDEX)"
@@ -29,7 +35,7 @@ test-index: index_test
 test-discovery: discovery_test
 	./discovery_test
 
-test: test-discovery test-index mgv_voice.so samples host_test tv_test
+test: test-radio test-discovery test-index mgv_voice.so samples host_test tv_test
 	./samples fixture
 	python3 fixtures.py ./host_test
 	python3 verify.py

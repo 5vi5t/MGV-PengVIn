@@ -61,7 +61,7 @@ static void stats(void) {
     bool active=host->memory.read(host->title_base+SLOT,(uint8_t*)&slot,sizeof slot) &&
                 slot==(uintptr_t)wave_get;
     char s[640];
-    snprintf(s,sizeof s,"MGV 0.2.2: vt27=%s calls=%lu eligible=%lu pool_word=%u fallback=%lu span_fail=%lu gain_en=%.2f gain_ru=%.2f",
+    snprintf(s,sizeof s,"MGV 0.2.3: vt27=%s calls=%lu eligible=%lu pool_word=%u fallback=%lu span_fail=%lu gain_en=%.2f gain_ru=%.2f",
         active?"active":"missing",calls,eligible,pool_word,fallback,span_fail,(double)gain_en,(double)gain_ru);
     logmsg(active?PENGVIN_LOG_INFO:PENGVIN_LOG_WARN,s);
     snprintf(s,sizeof s,"MGV skips: player=%lu inactive=%lu channels=%lu source=%lu codec=%lu cursor=%lu data=%lu pool=%lu slot=%lu rate=%lu busy=%lu read_errors=%lu write_errors=%lu",
@@ -166,11 +166,17 @@ static void mix(Track *t,Identity id,uint32_t cursor,uint32_t tick,float rate,fl
     uint32_t max=(uint32_t)(rate*256)+2; if(max<256) max=256;
     bool continuous=p->id.data && cursor>p->cursor && cursor-p->cursor<=max+2 && tick-p->tick<=2;
     uint32_t from=continuous?p->cursor:id.origin;
-    if(from>=cursor || cursor-from>max) from=cursor>max?cursor-max:0;
+    // max limits continuity; after a gap reconstruct one output block at the source rate.
+    bool estimated=from>=cursor || cursor-from>max;
+    if(estimated) {
+        uint32_t span=(uint32_t)(rate*256+.5f);
+        if(!span) span=1;
+        from=cursor>span?cursor-span:0;
+    }
     unsigned delta=cursor-from;
     unsigned count=256, offset=0;
-    float phase=continuous && p->frac>=0 && p->frac<2?p->frac:0;
-    if(!continuous || (rate==1 && delta<256)) {
+    float phase=!estimated && continuous && p->frac>=0 && p->frac<2?p->frac:0;
+    if(!estimated && (!continuous || (rate==1 && delta<256))) {
         count=(unsigned)(delta/rate+.5f);
         if(!count) count=1;
         if(count>256) count=256;
@@ -436,7 +442,7 @@ static bool init(pengvin_mod_callbacks_t *cb) {
     tv_stage();
     hits=mixes=errors=lookups=0;
     cb->shutdown=shutdown_mod;cb->tick=tick;ready=true;
-    logmsg(PENGVIN_LOG_INFO,"MGV 0.2.2: WavePlayer vt[27] staged; Opus 1/2/4 channels");return true;
+    logmsg(PENGVIN_LOG_INFO,"MGV 0.2.3: WavePlayer vt[27] staged; Opus 1/2/4 channels");return true;
 }
 __attribute__((visibility("default")))
 bool pengvin_mod_entry(const pengvin_host_api_t *h,pengvin_mod_callbacks_t *cb) {

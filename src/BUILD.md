@@ -21,6 +21,10 @@ Discovery runs at startup only, in the directory containing the index. It probes
 
 `tv_patch_<digits>.pak` and `.pack` are counted and logged separately by name, never routed to the voice mixer. The ABI test checks the four-file layout including a sparse file named `tv_patch_001.pak` with a deliberately matching voice prefix. This is a namespace isolation and discovery test only, not a TV asset, parser or playback test.
 
+## Radio timing (0.2.3)
+
+`make SDK="$sdk" test-radio` needs no voice packs, index or running game. It runs `mix()` on a prefilled linear decoder ring and checks every output position at 24, 32, 48 and 96 kHz, stale phase, repeated calls, partial blocks and uninterrupted playback. `make test` includes this and an additional check of the compiled plugin: `host_test` simulates missed calls and compares the 256 resumed outputs against a 1:1 reference from the same decoded mono stream. The latter requires the private fixtures above. Neither test runs the actual game.
+
 ## MGVDub update (0.2.2)
 
 `make test-index INDEX=/path/to/voices.idx` requires no SDK or game. It checks MGV1 metadata with the production `supported()` predicate and checks index size and key order, **not** payloads. For the supplied updated index (`8064b0247e5c443a719d2b7ef90dfa5a4f044e2c78bc28ba31d77501f30bdede`), expect 3300734 supported rows, 1241720 mono 0x80. With the old index expect 3292456 supported rows, no 0x80. `make SDK="$sdk" test INDEX=/path/to/new/voices.idx` additionally runs the full suite with the original fixture directory described above. Keep assertions enabled in C and Python.
