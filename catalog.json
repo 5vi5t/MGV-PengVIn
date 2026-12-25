@@ -5,7 +5,7 @@
     {
       "id": "mgv-voice",
       "name": "MGV — русская озвучка",
-      "version": "0.2.7",
+      "version": "0.3.0",
       "author": "5vi5t",
       "category": "Audio",
       "summary": "Русская озвучка MGVDub: диалоги и внутриигровое ТВ.",
@@ -14,10 +14,10 @@
       "upstream": "https://github.com/5vi5t/MGV-PengVIn",
       "prebuilt": {
         "repo": "5vi5t/MGV-PengVIn",
-        "tag": "v0.2.7",
-        "asset": "MGV-PengVIn-0.2.7-linux-x86_64.zip",
-        "sha256": "2ff0b8c8a82fcc527c42e44389a313e893a2cedef1932d4a390999e614f6a570",
-        "size": 32318
+        "tag": "v0.3.0",
+        "asset": "MGV-PengVIn-0.3.0-linux-x86_64.zip",
+        "sha256": "c6ec82980214c2999233dfc4a53e750afb2b9ce30cd4cf70c80cd909531e3748",
+        "size": 34535
       }
     }
   ]

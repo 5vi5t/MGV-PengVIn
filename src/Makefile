@@ -30,7 +30,7 @@ cache_test: cache_test.c mgv.c profile.h voice.h tv.h tv_pack.h $(SDK)/pengvin_m
 test-cache: cache_test
 	./cache_test
 
-.PHONY: test test-cache test-discovery test-index test-radio test-catalog release
+.PHONY: test test-perf test-cache test-discovery test-index test-radio test-catalog release
 test-catalog:
 	python3 release.py --metadata-only
 
@@ -47,7 +47,10 @@ test-index: index_test
 test-discovery: discovery_test
 	./discovery_test
 
-test: test-catalog test-cache test-radio test-discovery test-index mgv_voice.so samples host_test tv_test
+test-perf: mgv_voice.so host_test
+	python3 bench.py --check --loads 256:65 128 129 256 257
+
+test: test-catalog test-perf test-cache test-radio test-discovery test-index mgv_voice.so samples host_test tv_test
 	./samples fixture
 	python3 fixtures.py ./host_test
 	python3 verify.py

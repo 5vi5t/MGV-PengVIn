@@ -9,7 +9,7 @@
 #include <math.h>
 
 // Only the title build described in PengVIn contract/benchmark-geometry.md.
-enum { VT=0x65f4e20, GETTER=0x43a91f0, POOL=0xa923120, AUDIO=0xa924088, N=2048, DECODERS=128 };
+enum { VT=0x65f4e20, GETTER=0x43a91f0, POOL=0xa923120, AUDIO=0xa924088, N=2048, DECODERS=256 };
 static const uint8_t getter[]={0x0f,0xb7,0x81,0xaa,0,0,0,0xc3};
 static const pengvin_host_api_t *host;
 static Library lib;
@@ -28,7 +28,6 @@ static _Atomic uint64_t calls, busy, bad_player, inactive, bad_channels, bad_sou
     other_codec, zero_cursor, bad_data, bad_pool, fallback, bad_slot, bad_rate,
     eligible, read_errors, write_errors, span_fail;
 static _Atomic uint64_t prev_links,handoffs,ambiguous;
-static uint64_t lru;
 static bool ready;
 
 typedef struct {
@@ -46,7 +45,7 @@ typedef struct {
 typedef struct Track {
     struct Track *older,*newer,*next;
     uintptr_t player;
-    uint64_t used;
+    struct Track *prev_pcm,*next_pcm;
     bool busy;
     Playback play;
     Playback published; // Last completed block; only accessed under cache.
@@ -55,7 +54,9 @@ typedef struct Track {
 static Track tracks[N];
 static Track *bucket[N],*oldest,*newest;
 static Stream streams[DECODERS];
-static Track *owners[DECODERS];
+static Track *cold,*hot; // idle decoder owners, oldest to newest
+static Stream *unused[DECODERS];
+static unsigned free_count;
 static uint64_t donors[N/64];
 static _Atomic uint64_t evictions,bindings,steals,restarts;
 static _Thread_local uint8_t scratch[16384];
@@ -72,7 +73,7 @@ static void stats(void) {
     bool active=host->memory.read(host->title_base+SLOT,(uint8_t*)&slot,sizeof slot) &&
                 slot==(uintptr_t)wave_get;
     char s[640];
-    snprintf(s,sizeof s,"MGV 0.2.7: vt27=%s calls=%lu eligible=%lu pool_word=%u fallback=%lu span_fail=%lu gain_en=%.2f gain_ru=%.2f",
+    snprintf(s,sizeof s,"MGV 0.3.0: vt27=%s calls=%lu eligible=%lu pool_word=%u fallback=%lu span_fail=%lu gain_en=%.2f gain_ru=%.2f",
         active?"active":"missing",calls,eligible,pool_word,fallback,span_fail,(double)gain_en,(double)gain_ru);
     logmsg(active?PENGVIN_LOG_INFO:PENGVIN_LOG_WARN,s);
     snprintf(s,sizeof s,"MGV skips: player=%lu inactive=%lu channels=%lu source=%lu codec=%lu cursor=%lu data=%lu pool=%lu slot=%lu rate=%lu busy=%lu read_errors=%lu write_errors=%lu",
@@ -105,7 +106,30 @@ FIELD(f32,float)
 // Keep cheap identities (including misses) separate from expensive Opus rings.
 // A busy track is still indexed, but never on the idle LRU or loaned out.
 static unsigned bin(uintptr_t player) {return finish_id(player)%N;}
+// Both lists and the free stack are protected by cache. A busy player is
+// absent from both lists, including during read/decode and donor transfer.
+static void init_streams(void) {
+    cold=hot=NULL;
+    free_count=DECODERS;
+    for(int i=0;i<DECODERS;i++) unused[DECODERS-1-i]=streams+i;
+}
+static void unlink_pcm(Track *t) {
+    if(t->prev_pcm) t->prev_pcm->next_pcm=t->next_pcm; else cold=t->next_pcm;
+    if(t->next_pcm) t->next_pcm->prev_pcm=t->prev_pcm; else hot=t->prev_pcm;
+    t->prev_pcm=t->next_pcm=NULL;
+}
+static void drop_pcm(Track *t) {
+    if(!t->stream) return;
+    unlink_pcm(t);
+    unused[free_count++]=t->stream;
+    t->stream=NULL;
+}
 static void append_idle(Track *t) {
+    if(t->stream) {
+        t->prev_pcm=hot;t->next_pcm=NULL;
+        if(hot) hot->next_pcm=t; else cold=t;
+        hot=t;
+    }
     t->older=newest;t->newer=NULL;
     if(newest) newest->newer=t; else oldest=t;
     newest=t;
@@ -129,14 +153,15 @@ static Track *claim(uintptr_t player) {
             *slot=t->next;
             evictions++;
         }
-        if(t->stream) {owners[t->stream-streams]=NULL;t->stream=NULL;}
+        drop_pcm(t);
         t->play=(Playback){0};publish(t,t->play);
         t->player=player;t->next=*head;*head=t;
     }
     if(t && !t->busy) {
         if(t->older) t->older->newer=t->newer; else oldest=t->newer;
         if(t->newer) t->newer->older=t->older; else newest=t->older;
-        t->busy=true;t->used=++lru;
+        if(t->stream) unlink_pcm(t);
+        t->busy=true;
     } else t=NULL;
     pthread_mutex_unlock(&cache);
     return t;
@@ -150,26 +175,31 @@ static void unclaim(Track *t) {
 // Called only for a block that actually needs PCM, not on a cache miss.
 static bool bind_stream(Track *t) {
     pthread_mutex_lock(&cache);
-    int best=-1;
-    for(int i=0;i<DECODERS;i++) {
-        Track *q=owners[i];
-        if(!q) {best=i;break;}
-        if(!q->busy && (best<0 || q->used<owners[best]->used)) best=i;
+    if(!free_count && cold) {
+        // LRU is pathological on cyclic scans of capacity+1 players: the
+        // next player always loses its decoder. Recycle the just-used end
+        // when even the oldest is current. Prefer stale owners otherwise.
+        uint32_t age=t->play.tick-cold->published.tick;
+        drop_pcm(age<=1 && cold->published.rendered ? hot : cold);
+        steals++;
     }
-    if(best>=0) {
-        if(owners[best]) {owners[best]->stream=NULL;steals++;}
-        owners[best]=t;t->stream=streams+best;t->stream->entry=NULL;
+    if(free_count) {
+        t->stream=unused[--free_count];
+        t->stream->entry=NULL;
         bindings++;
     }
     pthread_mutex_unlock(&cache);
-    return best>=0;
+    return t->stream!=NULL;
 }
 static uint64_t hash_source(uintptr_t addr,uint32_t length) {
     uint64_t h=GOLD^length;
+    // Keep the first 2048 bytes for resolve's fallback, even across chunks.
+    unsigned keep=0;
     while(length) {
-        unsigned n=length>sizeof scratch?sizeof scratch:length;
-        if(!read_at(addr,scratch,n)) {read_errors++;return 0;}
-        h=update_id(h,scratch,n); addr+=n; length-=n;
+        unsigned cap=sizeof scratch-keep, n=length>cap?cap:length;
+        if(!read_at(addr,scratch+keep,n)) {read_errors++;return 0;}
+        h=update_id(h,scratch+keep,n); addr+=n; length-=n;
+        keep=2048;
     }
     return finish_id(h);
 }
@@ -238,9 +268,9 @@ static const Entry *handoff(Track *t,Identity id,uint32_t from,uint32_t cursor,u
             // Transfer the warm ring and decoder in O(1); no audio I/O under cache.
             Stream *spare=t->stream;
             t->stream=donor->stream;
-            donor->stream=spare;
-            if(t->stream) owners[t->stream-streams]=t;
-            if(spare) {owners[spare-streams]=donor;spare->entry=NULL;}
+            if(donor->stream) unlink_pcm(donor);
+            donor->stream=NULL;
+            if(spare) unused[free_count++]=spare;
             // Keep the duplicate-getter guard, not a second active decoder.
             donor->play=(Playback){.id=donor->published.id,.cursor=donor->published.cursor,
                                    .detached=true};
@@ -266,7 +296,7 @@ static const Entry *resolve(Track *t,Identity id,uint32_t start) {
         }
     }
     if(!fits(e,id.channels) && id.length>2048 && !id.origin && id.channels==1) {
-        k=audio_id(id.data,2048);
+        k=finish_id(update_id(GOLD^2048,scratch,2048));
         e=k?lookup(&lib,k):NULL;
         if(e && e->channels!=1) return NULL;
     }
@@ -281,6 +311,28 @@ static float clip(float x) {return x>1.f?1.f:x< -1.f?-1.f:x;}
 static float interp(const Stream *s,unsigned ch,uint32_t i,float f) {
     float a=sample(s,i,ch);
     return f>0 && i+1<s->entry->samples ? a+(sample(s,i+1,ch)-a)*f : a;
+}
+// Integral unit-rate playback needs neither per-sample position conversion
+// nor interpolation. Preserve the reference expression's order and clipping.
+static void direct(const Stream *s,float *out,unsigned i,unsigned frames,float en,float ru) {
+    unsigned channels=s->entry->channels;
+    unsigned at=(i+s->entry->skip)%RING;
+    while(frames) {
+        unsigned n=frames<RING-at?frames:RING-at;
+        const int16_t *src=s->pcm+at*channels;
+        if(channels==2) {
+            for(unsigned j=0;j<n;j++) {
+                float bg=src[2*j]*(1.f/32768.f),v=src[2*j+1]*(1.f/32768.f);
+                out[j]=clip(out[j]*en+bg*(1-en)+v*ru);
+            }
+        } else {
+            for(unsigned j=0;j<n;j++) {
+                float v=src[j]*(1.f/32768.f);
+                out[j]=clip(out[j]*en+0.f*(1-en)+v*ru);
+            }
+        }
+        frames-=n;out+=n;at=0;
+    }
 }
 static void mix(Track *t,Identity id,uint32_t cursor,uint32_t tick,float rate,float frac,
                 bool tail,const uintptr_t slots[2]) {
@@ -362,7 +414,9 @@ static void mix(Track *t,Identity id,uint32_t cursor,uint32_t tick,float rate,fl
     begin=stamp();
     float en=atomic_load(&gain_en),ru=atomic_load(&gain_ru);
     if(e->pack==2) ru*=1.15f;
-    for(unsigned j=a;j<b;j++) {
+    if(id.channels==1 && rate==1 && start+a==first) {
+        direct(t->stream,pcm[0]+offset+a,first,b-a,en,ru);
+    } else for(unsigned j=a;j<b;j++) {
         double at=start+j*rate;
         uint32_t i=(uint32_t)at;
         float f=(float)(at-i);
@@ -392,8 +446,11 @@ static void mix(Track *t,Identity id,uint32_t cursor,uint32_t tick,float rate,fl
 static bool outputs(uintptr_t base,const uint8_t *w,unsigned ch,uintptr_t slots[2],uint32_t *tick) {
     uintptr_t pool,ag,buf;
     uint32_t n;
-    if(!READ(base+POOL,pool) || pool<65536 || pool>(uintptr_t)INTPTR_MAX-48 ||
-       !READ(pool,n) || !READ(pool+40,buf) || buf<65536 ||
+    uint8_t header[48];
+    if(!READ(base+POOL,pool) || pool<65536 || pool>(uintptr_t)INTPTR_MAX-48) {bad_pool++;return false;}
+    if(READ(pool,header)) {n=u32(header);buf=ptr(header+40);}
+    else if(!READ(pool,n) || !READ(pool+40,buf)) {bad_pool++;return false;}
+    if(buf<65536 ||
        buf>(uintptr_t)INTPTR_MAX-32768*SLOT_BYTES || buf%4 ||
        !READ(base+AUDIO,ag) || ag<65536 || ag>(uintptr_t)INTPTR_MAX-0x1550 ||
        !READ(ag+0x1548,*tick)) {bad_pool++;return false;}
@@ -481,10 +538,10 @@ static void cleanup(void) {
     ready=false;
     tv_cleanup();
     for(int i=0;i<DECODERS;i++) {
-        free(streams[i].opus);streams[i]=(Stream){0};owners[i]=NULL;
+        free(streams[i].opus);streams[i].opus=NULL;streams[i].entry=NULL;
     }
     memset(tracks,0,sizeof tracks);memset(bucket,0,sizeof bucket);
-    memset(donors,0,sizeof donors);oldest=newest=NULL;lru=0;
+    memset(donors,0,sizeof donors);oldest=newest=NULL;init_streams();
     release(&lib);host=NULL;
 }
 static void shutdown_mod(uintptr_t user) {
@@ -577,6 +634,7 @@ static bool init(pengvin_mod_callbacks_t *cb) {
         usable[0],usable[1],usable[2],missing,loaded,lib.detected,lib.tv,unsupported);
     logmsg(missing?PENGVIN_LOG_WARN:PENGVIN_LOG_INFO,line);
     if(missing==lib.count) {cleanup();return false;}
+    init_streams();
     for(int i=0;i<N;i++) append_idle(tracks+i);
     for(int i=0;i<DECODERS;i++) if(!allocate_stream(streams+i)) {cleanup();return false;}
     evictions=bindings=steals=restarts=0;
@@ -601,7 +659,7 @@ static bool init(pengvin_mod_callbacks_t *cb) {
     hits=mixes=errors=lookups=0;
     profile_init();
     cb->shutdown=shutdown_mod;cb->tick=tick;ready=true;
-    logmsg(PENGVIN_LOG_INFO,"MGV 0.2.7: WavePlayer vt[27] staged; Opus 1/2/4 channels");return true;
+    logmsg(PENGVIN_LOG_INFO,"MGV 0.3.0: WavePlayer vt[27] staged; Opus 1/2/4 channels");return true;
 }
 __attribute__((visibility("default")))
 bool pengvin_mod_entry(const pengvin_host_api_t *h,pengvin_mod_callbacks_t *cb) {

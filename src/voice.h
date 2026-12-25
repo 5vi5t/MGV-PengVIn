@@ -121,7 +121,7 @@ typedef struct {
     int fd;
     uint32_t pos, base, valid, begin, end;
     uint8_t data[WINDOW];
-    int16_t temp[MAX_FRAME*4], pcm[RING][4];
+    int16_t temp[MAX_FRAME*4], pcm[RING*4];
 } Stream;
 static bool allocate_stream(Stream *s) {
     int sizes[]={opus_decoder_get_size(1),opus_decoder_get_size(2),opus_multistream_decoder_get_size(2,2)};
@@ -152,19 +152,25 @@ static const uint8_t *peek(Stream *s,uint32_t n) {
     uint32_t left=s->entry->bytes-s->pos;
     if(n>left || n>WINDOW) return NULL;
     if(s->pos+n>s->base+s->valid) {
-        uint32_t count=left<WINDOW?left:WINDOW;
+        // Start small for short-lived voices. Keep the end of a split packet
+        // and grow to a full window for sustained playback and distant seeks.
+        uint32_t keep=s->base+s->valid-s->pos;
+        uint32_t target=s->pos<4096?4096:WINDOW;
+        if(target<n) target=n;
+        uint32_t count=left<target?left:target;
+        if(keep) memmove(s->data,s->data+(s->pos-s->base),keep);
 #ifdef PROFILE_ADD
         uint64_t start=stamp();
 #endif
-        bool ok=fetch(s->fd,s->data,count,s->entry->offset+s->pos);
+        bool ok=fetch(s->fd,s->data+keep,count-keep,s->entry->offset+s->pos+keep);
 #ifdef PROFILE_ADD
         elapsed(IO,start);
-        if(ok) PROFILE_ADD(pack_bytes,count);
+        if(ok) PROFILE_ADD(pack_bytes,count-keep);
 #endif
         if(!ok) return NULL;
         s->base=s->pos; s->valid=count;
     }
-    return s->data+s->pos-s->base;
+    return s->data+(s->pos-s->base);
 }
 // Requested range is in per-channel sample frames AFTER Opus pre-skip.
 // Keep 120 ms of decoder warm-up on a distant seek; never decode from zero each tick.
@@ -192,7 +198,11 @@ static bool prepare(Stream *s,const Library *l,const Entry *e,uint32_t first,uin
         elapsed(OPUS,start);
 #endif
         if(got!=frames) goto bad;
-        for(int i=0;i<got;i++) memcpy(s->pcm[(s->end+i)%RING],s->temp+i*e->channels,2*e->channels);
+        // Packed interleaved frames: at most two bulk copies, even on wrap.
+        unsigned at=s->end%RING, ch=e->channels;
+        unsigned head=(unsigned)got<RING-at?(unsigned)got:RING-at;
+        memcpy(s->pcm+at*ch,s->temp,head*ch*sizeof(int16_t));
+        if(head<(unsigned)got) memcpy(s->pcm,s->temp+head*ch,(got-head)*ch*sizeof(int16_t));
         s->end+=got;
     }
     return true;
@@ -200,7 +210,7 @@ bad:
     s->entry=NULL; return false;
 }
 static float sample(const Stream *s,uint32_t i,unsigned ch) {
-    return s->pcm[(i+s->entry->skip)%RING][ch]*(1.f/32768.f);
+    return s->pcm[((i+s->entry->skip)%RING)*s->entry->channels+ch]*(1.f/32768.f);
 }
 // One start-up scan per index. MGV1 has no filename table: use distinct
 // clips at the lowest offsets, so aliases in the index do not count twice.

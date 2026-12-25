@@ -34,7 +34,7 @@ int main(int argc,char **argv) {
             if(!prepare(&s,&l,e,start,stop-1)) {
                 fprintf(stderr,"decode failed: pack=%d offset=%lu frame=%u/%u pos=%u/%u\n",p,e->offset,start,e->samples,s.pos,e->bytes); return 1;
             }
-            if(out) for(uint32_t t=start;t<stop;t++) assert(fwrite(s.pcm[(t+e->skip)%RING],2,e->channels,out)==e->channels);
+            if(out) for(uint32_t t=start;t<stop;t++) assert(fwrite(s.pcm+((t+e->skip)%RING)*e->channels,2,e->channels,out)==e->channels);
         }
         if(out) assert(!fclose(out));
     }

@@ -50,15 +50,39 @@ def replay(d, so, n, voices, ticks, profile):
     return log, times, raw.read_bytes()
 
 
+def check(log, pcm, d, n, voices, ticks):
+    # Compare every output slot (including untouched misses) to one warm voice.
+    plain, _, single = replay(d, Path('mgv_voice.so'), 1, 1, ticks, False)
+    assert 'MGV profile:' not in plain
+    for i in range(ticks):
+        expected = single[i*1024:(i+1)*1024] * voices + struct.pack('<f', .125) * 256 * (n-voices)
+        assert pcm[i*n*1024:(i+1)*n*1024] == expected, (n, voices, i)
+    counters = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', log)}
+    assert counters['duplicates'] == n*ticks
+    assert counters['source_bytes'] == sum(range(3077, 3077+n))
+    assert counters['evictions'] == 0
+    assert counters['steals'] <= max(0, voices-256)*ticks
+    assert counters['restarts'] == counters['bindings'] == min(256, voices)+counters['steals']
+    assert counters['pack_bytes'] == 4096*counters['bindings']
+    stages = {name: int(count) for name, count in re.findall(r'MGV profile: (\w+) count=(\d+)', log)}
+    assert stages['get'] == 2*n*ticks and stages['hash'] == n
+    assert stages['prepare'] == stages['mix'] == voices*ticks
+    assert stages['pread'] == counters['bindings'] and stages['opus'] >= voices
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--base', type=Path)
     cli.add_argument('--repeat', type=int, default=1)
     cli.add_argument('--ticks', type=int, default=48)
     cli.add_argument('--profile', action='store_true')
+    cli.add_argument('--check', action='store_true', help='48-tick regression suite with profiling')
     cli.add_argument('--loads', nargs='+', default=['256:65', '128','129','192','256'])
     args = cli.parse_args()
-    assert args.repeat > 0
+    assert args.repeat > 0 and 2 <= args.ticks <= 3000
+    if args.check:
+        assert args.ticks == 48
+        args.profile = True
     for load in args.loads:
         n, _, v = load.partition(':')
         n, voices = int(n), int(v or n)
@@ -72,8 +96,10 @@ def main():
             results = {label: [] for label, _ in builds}
             ref = None
             for i in range(args.repeat):
-                for label, so in builds:
+                for label, so in (reversed(builds) if i % 2 else builds):
                     log, times, pcm = replay(d, so, n, voices, args.ticks, args.profile)
+                    if args.check and label == 'new':
+                        check(log, pcm, d, n, voices, args.ticks)
                     results[label].append(times)
                     if not i:
                         print(load, label, *[l.split(']: ')[-1] for l in log.splitlines()
@@ -83,6 +109,7 @@ def main():
                     elif pcm != ref:
                         pos = next(i for i, (x, y) in enumerate(zip(ref, pcm)) if x != y)
                         raise AssertionError(f'{load} PCM first difference at tick {pos//(1024*n)+1}, byte {pos}')
+            assert ref is not None
             for label, runs in results.items():
                 totals = [sum(t) for t in runs]
                 p95 = statistics.quantiles([t for run in runs for t in run], n=100, method='inclusive')[94]

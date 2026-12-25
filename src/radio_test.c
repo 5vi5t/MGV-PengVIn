@@ -26,7 +26,7 @@ static void check(unsigned hz,unsigned prev,unsigned cursor,unsigned tick,float 
     t.play=(Playback){.id=id,.cursor=prev,.tick=10,.entry=&e,.frac=frac};
     stream.entry=&e;
     stream.end=e.samples;
-    for(unsigned i=0;i<e.samples;i++) stream.pcm[i][0]=i;
+    for(unsigned i=0;i<e.samples;i++) stream.pcm[i]=i;
     for(unsigned j=0;j<256;j++) out[j]=-1;
     uintptr_t slots[2]={(uintptr_t)out,0};
     writes=0;
@@ -44,7 +44,29 @@ static void check(unsigned hz,unsigned prev,unsigned cursor,unsigned tick,float 
     mix(&t,id,cursor,tick,hz/48000.f,0,false,slots);
     assert(writes==1);
 }
+static void check_direct(void) {
+    static Stream s;
+    static Entry e={.samples=20000,.skip=312};
+    s.entry=&e;
+    for(int i=0;i<4*RING;i++) s.pcm[i]=(int16_t)(i*12347);
+    for(e.channels=1;e.channels<=2;e.channels++) {
+        for(int k=0;k<=10;k++) {
+            float en=k/10.f,ru=(10-k)*.3f;
+            unsigned first=RING-e.skip-71;
+            float got[256],ref[256];
+            for(int j=0;j<256;j++) {
+                got[j]=j%3?(j-123)/128.f:-0.f;
+                float bg=e.channels==1?0:interp(&s,0,first+j,0);
+                float v=interp(&s,e.channels-1,first+j,0);
+                ref[j]=clip(got[j]*en+bg*(1-en)+v*ru);
+            }
+            direct(&s,got,first,256,en,ru);
+            assert(!memcmp(got,ref,sizeof got));
+        }
+    }
+}
 int main(void) {
+    check_direct();
     const pengvin_host_api_t api={.memory={.read=read_slot,.write=write_slot}};
     host=&api;
     gain_ru=1;

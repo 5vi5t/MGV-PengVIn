@@ -21,6 +21,43 @@ Discovery runs at startup only, in the directory containing the index. It probes
 
 `tv_patch_<digits>.pak` and `.pack` are counted and logged separately by name, never routed to the voice mixer. The ABI test checks the four-file layout including a sparse file named `tv_patch_001.pak` with a deliberately matching voice prefix. This is a namespace isolation and discovery test only, not a TV asset, parser or playback test.
 
+## Performance (0.3.0)
+
+Before optimization, `48bf10d` added opt-in instrumentation and an ABI replay to v0.2.7. Set `MGV_PROFILE=1` **before loading** to get cumulative counts, total and peak monotonic ns in the existing frame/shutdown report. `get` times processing after the original getter and lifetime guard; `hash` includes source reads; `prepare` includes packet reads and Opus; `mix` times arithmetic, not host writes. `pread` counts pack window refills, not physical disk I/O. `pack_bytes` and `host_reads` also include TV when active. The counters overlap, and live snapshots can straddle a block. No per-block log, timer calls off by default. Profile separately from benchmarking.
+
+At 128 translated players the instrumented baseline spent 135 ms in prepare (102 ms in Opus) and 18 ms in mixing. At 129, LRU reclaimed the next player's decoder on every block: 6064 steals, 6192 starts, 35346 Opus calls, 202899456 pack bytes and 2930 ms in prepare. **0.3.0**: 0 steals, 129 starts, 1806 Opus calls and 528384 pack bytes on that same replay. A separate idle decoder list and free stack remove the owner scan. When even the oldest rendered owner is recent, recycle the most recently used idle owner rather than walking into the next request. At 257 players this gave 48 steals instead of 12208. Busy owners stay off both idle lists. All 256 decoder slots are reserved before playback; the larger pool costs memory. In a separate four-tick `/usr/bin/time -f %M` run at 256 voices, host peak RSS was 48464 vs 63020 KiB (whole test process, not a game footprint).
+
+Read 4 KiB initially, keep split packet tails and grow up to 32 KiB. Reuse the guarded source prefix on fallback. In the 256:65 run host reads fell from 200175 to 175408 and source bytes from 1211520 to 820352. Packed PCM rings need at most two copies per packet. The unit-rate integer-phase mono output loop keeps the original gain, operation order and clipping; fractional rates and stereo output still use the general mixer.
+
+### Paired results
+
+Linux x86-64 VPS, GCC 15.2 `-O2`, libopus 1.6.1, same SDK, profiling **off**. `base` was rebuilt from `bcfc507` and its ELF compared byte-for-byte to the v0.2.7 GitHub ZIP. Both DSOs run through the same ABI host, alternating order across three pairs. Each run starts fresh: 48 ticks, round-robin players, 256 frames, two getter calls per block. `256:65` means 256 players of which 65 are translated; otherwise all translated. Distinct test IDs and pack offsets, same real two-stem speech clip. Times include host loop and slot capture, exclude initialization and writing results to disk. Median of total times and inclusive p95 across all ticks, ms. All raw float slot bytes (including misses) compared equal to the baseline on every run.
+
+| Players | 0.2.7 median | 0.3.0 median | 0.2.7 p95 tick | 0.3.0 p95 tick | Bytes/run |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1.117 | 1.279 | 0.078 | 0.076 | 49152 |
+| 256:65 | 85.537 | 69.179 | 5.055 | 3.732 | 12582912 |
+| 128 | 133.883 | 110.378 | 8.250 | 6.929 | 6291456 |
+| 129 | 2884.585 | 118.834 | 78.559 | 7.269 | 6340608 |
+| 192 | 4463.491 | 188.308 | 123.087 | 11.312 | 9437184 |
+| 256 | 5874.781 | 248.911 | 164.719 | 14.930 | 12582912 |
+| 257 | 5917.113 | 282.197 | 159.737 | 16.720 | 12632064 |
+
+The very short single-player run was slower; over 1200 ticks (11 pairs) the medians were 27.550 vs 23.107 ms. A longer 129-player check (256 ticks) also matched all 33816576 float PCM bytes. `cmp` matched all 13 `.s16` files from both full suites (13697920 bytes, including decoded stems, mono, dialogue and TV). These are fixture results, not a guarantee for other clips, game FPS, real-time deadlines, cold storage or arbitrary player order. No game session or full voice set was tested.
+
+From `src/` with the private fixture described above and an extracted baseline library:
+
+```sh
+make SDK="$sdk" test-perf
+old=/absolute/path/to/0.2.7/mgv-voice/mgv_voice.so
+python3 bench.py --base "$old" --repeat 3 --loads 1 256:65 128 129 192 256 257
+python3 bench.py --base "$old" --ticks 256 --loads 129
+python3 bench.py --base "$old" --repeat 11 --ticks 1200 --loads 1
+python3 bench.py --profile --loads 256:65 128 129 192 256 257
+```
+
+`test-perf` is in `test` and `release`. It checks actual writes, misses, profile on/off, bounded restarts, read volume and byte equality against uninterrupted single-player playback, not wall-clock thresholds. To reproduce the instrumented **before** run, build `48bf10d` separately and run its `bench.py --profile`. Use trusted DSOs only.
+
 ## Mixer capacity (0.2.7)
 
 `make SDK="$sdk" test-cache` needs no assets. It checks decoder ownership under saturation and keeps a player busy while the identity cache wraps twice. The full `test` and `release` targets also run `room_test.h` through `tv_test.c`: the actual shared library handles 256 interleaved WavePlayers (65 translated) while another thread opens, plays, reopens and closes TV. Verify every written PCM block, duplicates and the post-TV continuation. Expect 256 lookups, 65 matches and 65 decoder starts for 3120 translated blocks. The old 64-track cache instead performed 12288 lookups and 3120 matches on this sequence. These are deterministic operation counts, not measured game FPS. As in the separate ABI tests, the host and identifiers are simulated and TV uses real Opus speech in a synthetic MGVT container.

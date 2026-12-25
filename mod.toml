@@ -1,5 +1,5 @@
 name = "MGV — русская озвучка"
-version = "0.2.7"
+version = "0.3.0"
 description = "Диалоги MGV1 с автопоиском .pak/.pack и ТВ Bink с tv_patch_001.pak (MGVT)."
 library = "mgv_voice.so"
 abi = "1.6"
