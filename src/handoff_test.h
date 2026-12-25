@@ -59,6 +59,23 @@ static void handoff_test(void) {
     // No donor. The third PREV link alone covers this block.
     step(1,1032,900006,4096,256,3400,true);
     step(1,1032,900006,4096,512,3401,true);
+    // A donor can finish later in the same tick. The missed block stays
+    // untouched even on a repeated getter; resume at the next block, not zero.
+    step(3,1024,900008,4096,512,3510,false);
+    step(0,3077,900008,0,256,3510,true);
+    step(3,1024,900008,4096,512,3510,false);
+    step(3,1024,900008,4096,768,3511,true);
+    step(0,3077,900008,0,256,3511,false);
+    step(3,1024,900008,4096,1024,3512,true);
+    // Re-check all guards on retries, even after multiple missed blocks.
+    step(3,1024,900009,4096,512,3520,false);
+    step(3,1024,900009,4096,768,3521,false);
+    step(0,3077,900009,0,256,3521,true);
+    step(1,3077,900009,0,256,3521,true);
+    step(3,1024,900009,4096,1024,3522,false); // ambiguous
+    step(3,1024,900010,512,512,3530,false);
+    step(0,3077,900010,0,256,3530,true);
+    step(3,1024,900010,512,768,3531,false); // no longer reading ahead
     assert(!fclose(reference));
-    puts("ABI handoff: PCM matches uninterrupted 003, PREV x3 and rejection checks passed");
+    puts("ABI handoff: PCM matches uninterrupted 003, late donor retry, PREV x3 and rejection checks passed");
 }

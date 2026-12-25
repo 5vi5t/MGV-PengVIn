@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
         print(run.stdout)
     run.check_returncode()
     assert 'ABI handoff: PCM matches' in run.stdout
-    assert 'MGV continuity: prev_links=1 handoffs=4 ambiguous=1' in run.stdout, run.stdout
+    assert 'MGV continuity: prev_links=1 handoffs=5 ambiguous=2' in run.stdout, run.stdout
     for line in run.stdout.splitlines():
         if line.startswith('ABI handoff:') or 'prev_links=1' in line:
             print(line)

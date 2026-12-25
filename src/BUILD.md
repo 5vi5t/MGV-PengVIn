@@ -21,7 +21,9 @@ Discovery runs at startup only, in the directory containing the index. It probes
 
 `tv_patch_<digits>.pak` and `.pack` are counted and logged separately by name, never routed to the voice mixer. The ABI test checks the four-file layout including a sparse file named `tv_patch_001.pak` with a deliberately matching voice prefix. This is a namespace isolation and discovery test only, not a TV asset, parser or playback test.
 
-## MGV 2.01 and packaging (0.2.5)
+## MGV 2.01 and packaging (0.2.6)
+
+The ABI test also covers a receiver called before the donor in the same tick. On 0.2.5 the block ending at 768 gets no write. The first miss and a duplicate after the donor publishes must leave the original intact; subsequent blocks must match uninterrupted PCM. Only a missing direct and PREV match on a queued mono source permits retries. Each new block rechecks donor eligibility without hashing the source again. Retries with two donors or after reaching the queued origin must leave audio untouched.
 
 `make SDK="$sdk" test INDEX=/path/to/2.01/voices.idx` includes the shared-object handoff test (`update_test.py`, `handoff_test.h`). Against 0.2.4 the first transfer fails: the 129th block is not written. The test compares the resumed PCM to uninterrupted playback and verifies the previous player's duplicate getter, same-tick transfers, the third PREV link, no-write cases for unrelated, expired, ambiguous and near-end candidates, and counters. A new source with no direct ID can resolve through up to three prior links. Failing that, only a one-channel player reading ahead with one compatible recent two-stem track of equal nonzero total duration may inherit its decoder. The time windows follow the supplied 2.01 PC audio behavior; this is not a general duration-based voice search. The 2.01 index (`32e62ffbe07b91bda946c20fff332cdf2e945103c0ce7bbbcb54615a6395009e`) has 3305471 supported rows including 87750 in pack 003. Index validation does not imply the complete pack was tested.
 

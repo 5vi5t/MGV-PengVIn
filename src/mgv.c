@@ -40,7 +40,7 @@ typedef struct {
     uint32_t cursor,tick,origin;
     float frac;
     const Entry *entry;
-    bool inherited, rendered, detached;
+    bool pending_handoff, inherited, rendered, detached;
 } Playback;
 typedef struct {
     uintptr_t player;
@@ -65,7 +65,7 @@ static void stats(void) {
     bool active=host->memory.read(host->title_base+SLOT,(uint8_t*)&slot,sizeof slot) &&
                 slot==(uintptr_t)wave_get;
     char s[640];
-    snprintf(s,sizeof s,"MGV 0.2.5: vt27=%s calls=%lu eligible=%lu pool_word=%u fallback=%lu span_fail=%lu gain_en=%.2f gain_ru=%.2f",
+    snprintf(s,sizeof s,"MGV 0.2.6: vt27=%s calls=%lu eligible=%lu pool_word=%u fallback=%lu span_fail=%lu gain_en=%.2f gain_ru=%.2f",
         active?"active":"missing",calls,eligible,pool_word,fallback,span_fail,(double)gain_en,(double)gain_ru);
     logmsg(active?PENGVIN_LOG_INFO:PENGVIN_LOG_WARN,s);
     snprintf(s,sizeof s,"MGV skips: player=%lu inactive=%lu channels=%lu source=%lu codec=%lu cursor=%lu data=%lu pool=%lu slot=%lu rate=%lu busy=%lu read_errors=%lu write_errors=%lu",
@@ -195,7 +195,8 @@ static const Entry *handoff(Track *t,Identity id,uint32_t from,uint32_t cursor,u
     pthread_mutex_unlock(&cache);
     return e;
 }
-static const Entry *resolve(Track *t,Identity id,uint32_t start,uint32_t cursor,uint32_t tick) {
+static const Entry *resolve(Track *t,Identity id,uint32_t start) {
+    t->play.pending_handoff=false;
     lookups++;
     uint64_t k=audio_id(t,id.data,id.length);
     if(!k) return NULL;
@@ -204,9 +205,8 @@ static const Entry *resolve(Track *t,Identity id,uint32_t start,uint32_t cursor,
         e=linked_entry(k,PREV_ID,id,start);
         if(e) prev_links++;
         else {
-            e=handoff(t,id,start,cursor,tick);
-            t->play.inherited=e!=NULL;
-            return e;
+            t->play.pending_handoff=true;
+            return NULL;
         }
     }
     if(!fits(e,id.channels) && id.length>2048 && !id.origin && id.channels==1) {
@@ -260,10 +260,20 @@ static void mix(Track *t,Identity id,uint32_t cursor,uint32_t tick,float rate,fl
             from>=p->origin && from-p->origin<p->entry->samples && from<id.total;
         if(!follow) {
             p->inherited=false;
-            p->entry=resolve(t,id,from,cursor,tick);
+            p->entry=resolve(t,id,from);
             if(p->entry) p->origin=origin(p->entry,id);
         }
         p->id=id;
+    }
+    // The index miss is stable, but a donor may finish later in this tick.
+    // Retry only the bounded donor scan, never rehash the same buffer.
+    if(p->pending_handoff) {
+        p->entry=handoff(t,id,from,cursor,tick);
+        if(p->entry) {
+            p->pending_handoff=false;
+            p->inherited=true;
+            p->origin=origin(p->entry,id);
+        }
     }
     p->rendered=false;
     p->cursor=cursor;p->tick=tick;p->frac=frac;
@@ -522,7 +532,7 @@ static bool init(pengvin_mod_callbacks_t *cb) {
     prev_links=handoffs=ambiguous=0;
     hits=mixes=errors=lookups=0;
     cb->shutdown=shutdown_mod;cb->tick=tick;ready=true;
-    logmsg(PENGVIN_LOG_INFO,"MGV 0.2.5: WavePlayer vt[27] staged; Opus 1/2/4 channels");return true;
+    logmsg(PENGVIN_LOG_INFO,"MGV 0.2.6: WavePlayer vt[27] staged; Opus 1/2/4 channels");return true;
 }
 __attribute__((visibility("default")))
 bool pengvin_mod_entry(const pengvin_host_api_t *h,pengvin_mod_callbacks_t *cb) {
