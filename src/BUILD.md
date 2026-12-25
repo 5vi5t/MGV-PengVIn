@@ -21,6 +21,10 @@ Discovery runs at startup only, in the directory containing the index. It probes
 
 `tv_patch_<digits>.pak` and `.pack` are counted and logged separately by name, never routed to the voice mixer. The ABI test checks the four-file layout including a sparse file named `tv_patch_001.pak` with a deliberately matching voice prefix. This is a namespace isolation and discovery test only, not a TV asset, parser or playback test.
 
+## Mixer capacity (0.2.7)
+
+`make SDK="$sdk" test-cache` needs no assets. It checks decoder ownership under saturation and keeps a player busy while the identity cache wraps twice. The full `test` and `release` targets also run `room_test.h` through `tv_test.c`: the actual shared library handles 256 interleaved WavePlayers (65 translated) while another thread opens, plays, reopens and closes TV. Verify every written PCM block, duplicates and the post-TV continuation. Expect 256 lookups, 65 matches and 65 decoder starts for 3120 translated blocks. The old 64-track cache instead performed 12288 lookups and 3120 matches on this sequence. These are deterministic operation counts, not measured game FPS. As in the separate ABI tests, the host and identifiers are simulated and TV uses real Opus speech in a synthetic MGVT container.
+
 ## MGV 2.01 and packaging (0.2.6)
 
 The ABI test also covers a receiver called before the donor in the same tick. On 0.2.5 the block ending at 768 gets no write. The first miss and a duplicate after the donor publishes must leave the original intact; subsequent blocks must match uninterrupted PCM. Only a missing direct and PREV match on a queued mono source permits retries. Each new block rechecks donor eligibility without hashing the source again. Retries with two donors or after reaching the queued origin must leave audio untouched.

@@ -24,4 +24,4 @@ cor=sum(x*y for x,y in zip(mono,ref))/math.sqrt(sum(x*x for x in mono)*sum(y*y f
 print('Re-encoded 32 kHz source timeline, correlation with speech:',cor)
 assert cor>.85
 m=tomllib.loads(pathlib.Path('mod.toml').read_text())
-assert m['library']=='mgv_voice.so' and m['abi']=='1.6' and m['version']=='0.2.6'
+assert m['library']=='mgv_voice.so' and m['abi']=='1.6' and m['version']=='0.2.7'

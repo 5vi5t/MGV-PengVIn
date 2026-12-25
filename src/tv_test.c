@@ -99,10 +99,12 @@ static void compare(int16_t ref[][4],unsigned n,float en,float ru) {
     }
 }
 static void shut(int i) {((Close)at(snd[i]+0x1a8))((uintptr_t)snd[i]);}
+#include "room_test.h"
 int main(int argc,char **argv) {
     assert(argc==2);void *so=dlopen("./mgv_voice.so",RTLD_NOW|RTLD_LOCAL);assert(so);
     pengvin_mod_entry_fn enter=(pengvin_mod_entry_fn)dlsym(so,"pengvin_mod_entry");assert(enter);
     FILE *f=fopen("quad.s16","rb");assert(f && fread(quad,1,sizeof quad,f)==sizeof quad);fclose(f);
+    f=fopen("mixed1.s16","rb");assert(f && fread(speech,1,sizeof speech,f)==sizeof speech);fclose(f);
     FILE *mix=fopen("tv_mixed.s16","wb");assert(mix);
     FILE *other=fopen("tv_second.s16","wb");assert(other);
     assert(!chdir(argv[1]));f=fopen("seek.s16","rb");assert(f && fread(seek_ref,1,sizeof seek_ref,f)==sizeof seek_ref);fclose(f);
@@ -164,6 +166,7 @@ int main(int argc,char **argv) {
     // A host without optional entry hooks must retain the voice mixer.
     h.hooks.stage_entry=NULL;
     assert(enter(&h,&cb) && waves==7 && tvs==3);cb.shutdown(0);
+    room_test(enter,h);
     assert(!dlclose(so));
     printf("TV ABI: %u PCM writes, %u forwarded unlocks, 359168 stereo frames exact, seek/loop/gains/fallback/restore checked\n",writes,commits);
 }
