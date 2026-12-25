@@ -94,9 +94,10 @@ static void play(unsigned ch,unsigned len,unsigned total,const char *name) {
 }
 static pengvin_utf8_t path(const char *s) {return (pengvin_utf8_t){(const uint8_t*)s,strlen(s)};}
 #include "handoff_test.h"
+#include "bench.h"
 int main(int argc,char **argv) {
-    assert(argc==2 || (argc==3 && !strcmp(argv[2],"update")));
-    void *so=dlopen("./mgv_voice.so",RTLD_NOW|RTLD_LOCAL);
+    assert(argc==7 || argc==2 || (argc==3 && !strcmp(argv[2],"update")));
+    void *so=dlopen(argc==7?argv[2]:"./mgv_voice.so",RTLD_NOW|RTLD_LOCAL);
     if(!so) {puts(dlerror());return 1;}
     pengvin_mod_entry_fn enter=(pengvin_mod_entry_fn)dlsym(so,"pengvin_mod_entry");assert(enter);
     base=mmap(NULL,0xb06d000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -118,6 +119,7 @@ int main(int argc,char **argv) {
     assert(!enter(&h,&cb));memcpy(base+0x43a91f0,getter,8);
     size_t page=sysconf(_SC_PAGESIZE);
     assert(!mprotect((void*)((b+0x43a91f0)&~(page-1)),page,PROT_READ|PROT_EXEC));
+    if(argc==7) return bench(argv,&h,&cb,enter);
     h.title_timestamp++;assert(!enter(&h,&cb));h.title_timestamp--;
     char bad[4096];snprintf(bad,sizeof bad,"%s/bad",argv[1]);h.mod_dir=path(bad);assert(!enter(&h,&cb));
     h.mod_dir=path(argv[1]);refuse=true;assert(!enter(&h,&cb) && !pending);refuse=false;

@@ -153,7 +153,15 @@ static const uint8_t *peek(Stream *s,uint32_t n) {
     if(n>left || n>WINDOW) return NULL;
     if(s->pos+n>s->base+s->valid) {
         uint32_t count=left<WINDOW?left:WINDOW;
-        if(!fetch(s->fd,s->data,count,s->entry->offset+s->pos)) return NULL;
+#ifdef PROFILE_ADD
+        uint64_t start=stamp();
+#endif
+        bool ok=fetch(s->fd,s->data,count,s->entry->offset+s->pos);
+#ifdef PROFILE_ADD
+        elapsed(IO,start);
+        if(ok) PROFILE_ADD(pack_bytes,count);
+#endif
+        if(!ok) return NULL;
         s->base=s->pos; s->valid=count;
     }
     return s->data+s->pos-s->base;
@@ -176,7 +184,13 @@ static bool prepare(Stream *s,const Library *l,const Entry *e,uint32_t first,uin
         if(first>s->end+(unsigned)frames+MAX_FRAME) {
             s->end+=frames; s->begin=s->end; continue;
         }
+#ifdef PROFILE_ADD
+        uint64_t start=stamp();
+#endif
         int got=decode(s,e,p,len);
+#ifdef PROFILE_ADD
+        elapsed(OPUS,start);
+#endif
         if(got!=frames) goto bad;
         for(int i=0;i<got;i++) memcpy(s->pcm[(s->end+i)%RING],s->temp+i*e->channels,2*e->channels);
         s->end+=got;

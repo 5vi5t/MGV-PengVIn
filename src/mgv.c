@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "pengvin_mod.h"
+#include "profile.h"
 #include "voice.h"
 #include <pthread.h>
 #include <stdatomic.h>
@@ -65,6 +66,7 @@ static void logmsg(unsigned level,const char *s) {
 static void tv_stats(void);
 static void stats(void) {
     tv_stats();
+    profile_stats(logmsg,PENGVIN_LOG_INFO);
     // Snapshot on the frame thread only, never format strings in the audio path.
     uintptr_t slot=0;
     bool active=host->memory.read(host->title_base+SLOT,(uint8_t*)&slot,sizeof slot) &&
@@ -88,6 +90,7 @@ static void stats(void) {
     logmsg(PENGVIN_LOG_INFO,s);
 }
 static bool read_at(uintptr_t addr,void *dst,size_t n) {
+    PROFILE_ADD(host_reads,1);
     return addr>=65536 && addr<=INTPTR_MAX-n && host->memory.read(addr,dst,n);
 }
 #define READ(a,v) read_at((a),&(v),sizeof(v))
@@ -161,7 +164,7 @@ static bool bind_stream(Track *t) {
     pthread_mutex_unlock(&cache);
     return best>=0;
 }
-static uint64_t audio_id(uintptr_t addr,uint32_t length) {
+static uint64_t hash_source(uintptr_t addr,uint32_t length) {
     uint64_t h=GOLD^length;
     while(length) {
         unsigned n=length>sizeof scratch?sizeof scratch:length;
@@ -169,6 +172,13 @@ static uint64_t audio_id(uintptr_t addr,uint32_t length) {
         h=update_id(h,scratch,n); addr+=n; length-=n;
     }
     return finish_id(h);
+}
+static uint64_t audio_id(uintptr_t addr,uint32_t length) {
+    uint64_t start=stamp();
+    uint64_t k=hash_source(addr,length);
+    PROFILE_ADD(source_bytes,length);
+    elapsed(HASH,start);
+    return k;
 }
 static bool same(Identity a,Identity b) {
     return a.data==b.data && a.prefix==b.prefix && a.origin==b.origin && a.length==b.length &&
@@ -276,7 +286,7 @@ static void mix(Track *t,Identity id,uint32_t cursor,uint32_t tick,float rate,fl
                 bool tail,const uintptr_t slots[2]) {
     Playback *p=&t->play;
     bool match=same(id,p->id);
-    if(match && cursor==p->cursor) return; // same getter queried more than once
+    if(match && cursor==p->cursor) {PROFILE_ADD(duplicates,1);return;} // same getter queried more than once
     // Cursor distances are source frames, not 48 kHz output slots. Only a
     // measured advance can use the continuity tolerance, never a clip origin.
     uint32_t span=(uint32_t)(rate*256+.5f);
@@ -342,10 +352,14 @@ static void mix(Track *t,Identity id,uint32_t cursor,uint32_t tick,float rate,fl
     if(!t->stream && !bind_stream(t)) {busy++;return;}
     if(t->stream->entry!=e || first+e->skip<t->stream->begin ||
        (uint64_t)first+e->skip+RING<t->stream->end) restarts++;
-    if(!prepare(t->stream,&lib,e,first,last)) {errors++;p->entry=NULL;return;}
+    uint64_t begin=stamp();
+    bool ok=prepare(t->stream,&lib,e,first,last);
+    elapsed(PREP,begin);
+    if(!ok) {errors++;p->entry=NULL;return;}
     float pcm[2][256], original[256];
     for(unsigned c=0;c<id.channels;c++) if(!READ(slots[c],pcm[c])) {read_errors++;return;}
     if(id.channels==2) memcpy(original,pcm[0],sizeof original);
+    begin=stamp();
     float en=atomic_load(&gain_en),ru=atomic_load(&gain_ru);
     if(e->pack==2) ru*=1.15f;
     for(unsigned j=a;j<b;j++) {
@@ -360,6 +374,7 @@ static void mix(Track *t,Identity id,uint32_t cursor,uint32_t tick,float rate,fl
             *x=clip(*x*en+bg*(1-en)+v*ru);
         }
     }
+    elapsed(MIX,begin);
     for(unsigned c=0;c<id.channels;c++) {
         if(!host->memory.write(slots[c]+4*(offset+a),(const uint8_t*)&pcm[c][offset+a],4*(b-a))) {
             write_errors++;
@@ -447,7 +462,11 @@ static uint32_t __attribute__((ms_abi)) wave_get(uintptr_t player) {
     if(player<65536 || player>(uintptr_t)INTPTR_MAX-0x118 || player%8) {bad_player++;return 0;}
     uint32_t result=original_get(player);
     if(pthread_rwlock_tryrdlock(&life)) {busy++;return result;}
-    if(ready) process(player);
+    if(ready) {
+        uint64_t start=stamp();
+        process(player);
+        elapsed(GET,start);
+    }
     pthread_rwlock_unlock(&life);
     return result;
 }
@@ -580,6 +599,7 @@ static bool init(pengvin_mod_callbacks_t *cb) {
     tv_stage();
     prev_links=handoffs=ambiguous=0;
     hits=mixes=errors=lookups=0;
+    profile_init();
     cb->shutdown=shutdown_mod;cb->tick=tick;ready=true;
     logmsg(PENGVIN_LOG_INFO,"MGV 0.2.7: WavePlayer vt[27] staged; Opus 1/2/4 channels");return true;
 }
