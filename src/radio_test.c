@@ -65,7 +65,37 @@ static void check_direct(void) {
         }
     }
 }
+// Fail the second channel after the first was written. Undo must restore
+// the complete original first slot; never publish this block as rendered.
+static float stereo[2][256];
+static unsigned attempts;
+static bool read_stereo(uintptr_t addr,uint8_t *dst,size_t n) {
+    assert(n==sizeof stereo[0] && (addr==(uintptr_t)stereo[0] || addr==(uintptr_t)stereo[1]));
+    memcpy(dst,(void*)addr,n);return true;
+}
+static bool fail_right(uintptr_t addr,const uint8_t *src,size_t n) {
+    assert(n==sizeof stereo[0]);
+    attempts++;
+    if(attempts==2) {assert(addr==(uintptr_t)stereo[1]);return false;}
+    assert(addr==(uintptr_t)stereo[0]);memcpy(stereo[0],src,n);return true;
+}
+static void rollback(void) {
+    static Stream s;
+    static const Entry e={.channels=4,.samples=1024};
+    const pengvin_host_api_t api={.memory={.read=read_stereo,.write=fail_right}};
+    host=&api;
+    Identity id={.data=1,.channels=2};
+    Track t={.stream=&s,.play={.id=id,.entry=&e,.cursor=256,.tick=1}};
+    s.entry=&e;s.end=1024;
+    for(int j=0;j<256;j++) {stereo[0][j]=.25f;stereo[1][j]=-.5f;}
+    uintptr_t slots[2]={(uintptr_t)stereo[0],(uintptr_t)stereo[1]};
+    mix(&t,id,512,2,1,0,false,slots);
+    assert(attempts==3 && write_errors==1 && !t.play.rendered);
+    for(int j=0;j<256;j++) assert(stereo[0][j]==.25f && stereo[1][j]==-.5f);
+    host=NULL;
+}
 int main(void) {
+    rollback();
     check_direct();
     const pengvin_host_api_t api={.memory={.read=read_slot,.write=write_slot}};
     host=&api;

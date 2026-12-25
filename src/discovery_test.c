@@ -78,7 +78,16 @@ int main(void) {
     assert(load(&l,dir,NULL) && !available(&l,&rows[1]) && !available(&l,&rows[2]));
     release(&l);
     rows[2].offset=UINT64_MAX;index_file(rows,4);
-    assert(load(&l,dir,NULL) && !available(&l,&rows[2]));release(&l);
+    assert(load(&l,dir,NULL) && !available(&l,&rows[2]));
+    assert(l.info[2].end==UINT64_MAX);
+    release(&l);
+    // After discovery a pack can be truncated. A short packet read must
+    // invalidate the decoder rather than supply the remainder from memory.
+    assert(load(&l,dir,NULL));
+    int fd=openat(dir,names[0],O_WRONLY);assert(fd>=0 && !ftruncate(fd,3) && !close(fd));
+    Stream s={0};assert(allocate_stream(&s));
+    assert(!prepare(&s,&l,lookup(&l,1),0,255) && !s.entry);
+    free(s.opus);release(&l);
     rows[1].key=rows[0].key;index_file(rows,4);assert(!load(&l,dir,NULL));
     drop(names[0]);drop(names[2]);drop(names[3]);drop("voices.idx");
     drop("TV_PATCH_002.PACK");drop("ignored.pak.sample");drop("bad.pak");drop("pipe.pack");drop("broken.pak");

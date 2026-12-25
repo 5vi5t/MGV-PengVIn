@@ -73,7 +73,7 @@ static void stats(void) {
     bool active=host->memory.read(host->title_base+SLOT,(uint8_t*)&slot,sizeof slot) &&
                 slot==(uintptr_t)wave_get;
     char s[640];
-    snprintf(s,sizeof s,"MGV 0.3.0: vt27=%s calls=%lu eligible=%lu pool_word=%u fallback=%lu span_fail=%lu gain_en=%.2f gain_ru=%.2f",
+    snprintf(s,sizeof s,"MGV 0.3.1: vt27=%s calls=%lu eligible=%lu pool_word=%u fallback=%lu span_fail=%lu gain_en=%.2f gain_ru=%.2f",
         active?"active":"missing",calls,eligible,pool_word,fallback,span_fail,(double)gain_en,(double)gain_ru);
     logmsg(active?PENGVIN_LOG_INFO:PENGVIN_LOG_WARN,s);
     snprintf(s,sizeof s,"MGV skips: player=%lu inactive=%lu channels=%lu source=%lu codec=%lu cursor=%lu data=%lu pool=%lu slot=%lu rate=%lu busy=%lu read_errors=%lu write_errors=%lu",
@@ -582,13 +582,11 @@ static bool locate(pengvin_utf8_t dir,const char *suffix) {
     bool ok=load(&lib,fd,pack_notice);
     // As in 0.1.1, a patch-only leftover must not hide a complete set in
     // a later directory. A new index need not actually reference pack 0.
-    if(ok && lib.packs[0].fd<0) {
-        for(uint32_t i=0;i<lib.count;i++) if(!lib.rows[i].pack) {
-            logmsg(PENGVIN_LOG_WARN,lib.packs[0].ambiguous ?
-                "MGV1: pack=0 ambiguous; skipping directory" :
-                "MGV1: pack=0 missing or unmatched; skipping directory");
-            release(&lib);ok=false;break;
-        }
+    if(ok && lib.packs[0].fd<0 && lib.info[0].rows) {
+        logmsg(PENGVIN_LOG_WARN,lib.packs[0].ambiguous ?
+            "MGV1: pack=0 ambiguous; skipping directory" :
+            "MGV1: pack=0 missing or unmatched; skipping directory");
+        release(&lib);ok=false;
     }
     if(ok) tv_load(fd);
     close(fd);
@@ -606,20 +604,11 @@ static bool init(pengvin_mod_callbacks_t *cb) {
        !(host->size>=offsetof(pengvin_host_api_t,session) && locate(host->title_dir,"/mgv_voice"))) {
         logmsg(PENGVIN_LOG_ERROR,"Need MGV1 voices.idx and unambiguous matching .pak/.pack files in one directory; see README");return false;
     }
-    uint32_t usable[PACKS]={0},missing=0,unsupported=0;
-    bool referenced[PACKS]={0};
-    for(uint32_t i=0;i<lib.count;i++) {
-        const Entry *e=&lib.rows[i];
-        referenced[e->pack]=true;
-        if(available(&lib,e)) usable[e->pack]++;
-        else {
-            missing++;
-            if(!supported(e)) unsupported++;
-        }
-    }
+    uint32_t usable[PACKS],unsupported;
+    uint32_t missing=usage_counts(&lib,usable,&unsupported);
     char line[NAME_MAX+128];
     unsigned loaded=0;
-    for(int i=0;i<PACKS;i++) if(referenced[i]) {
+    for(int i=0;i<PACKS;i++) if(lib.info[i].rows) {
         const Pack *p=&lib.packs[i];
         if(p->fd>=0) {
             loaded++;
@@ -659,7 +648,7 @@ static bool init(pengvin_mod_callbacks_t *cb) {
     hits=mixes=errors=lookups=0;
     profile_init();
     cb->shutdown=shutdown_mod;cb->tick=tick;ready=true;
-    logmsg(PENGVIN_LOG_INFO,"MGV 0.3.0: WavePlayer vt[27] staged; Opus 1/2/4 channels");return true;
+    logmsg(PENGVIN_LOG_INFO,"MGV 0.3.1: WavePlayer vt[27] staged; Opus 1/2/4 channels");return true;
 }
 __attribute__((visibility("default")))
 bool pengvin_mod_entry(const pengvin_host_api_t *h,pengvin_mod_callbacks_t *cb) {

@@ -39,8 +39,16 @@ typedef struct {
     bool canonical, ambiguous;
 } Pack;
 typedef void (*PackNotice)(const char *name,uint64_t size,const char *status);
+// Only indexed snapshots large enough to amortize a 256 KiB directory.
+enum { PREFIXES=1u<<16 };
+typedef struct {
+    uint32_t rows, supported;
+    uint64_t end;
+} PackInfo;
 typedef struct {
     Entry *rows;
+    uint32_t *bounds;
+    PackInfo info[PACKS];
     uint32_t count;
     Pack packs[PACKS];
     unsigned detected,tv;
@@ -65,6 +73,7 @@ static int regular(int dir,const char *name,uint64_t *size) {
     *size=s.st_size; return fd;
 }
 static void release(Library *l) {
+    free(l->bounds); l->bounds=NULL;
     free(l->rows); l->rows=NULL; l->count=0;
     for(int i=0;i<PACKS;i++) {
         Pack *p=&l->packs[i];
@@ -87,6 +96,10 @@ static bool available(const Library *l,const Entry *e) {
 }
 static const Entry *lookup(const Library *l,uint64_t k) {
     uint32_t a=0,b=l->count;
+    if(l->bounds) {
+        unsigned p=k>>48;
+        a=l->bounds[p]; b=l->bounds[p+1];
+    }
     while(a<b) {
         uint32_t m=a+(b-a)/2;
         if(l->rows[m].key==k) return &l->rows[m];
@@ -333,6 +346,50 @@ static bool discover(Library *l,int dir,const Probes probes[PACKS]) {
     if(ok) for(int i=0;i<PACKS;i++) if(l->packs[i].fd>=0) return true;
     return false;
 }
+// Build ranges in the existing validation pass. Include *all* rows, even
+// unsupported ones: a found-but-unusable key is different from a miss.
+static bool inspect_index(Library *l,Probes probes[PACKS]) {
+    if(l->count>=PREFIXES) l->bounds=malloc((PREFIXES+1)*sizeof *l->bounds);
+    // NULL (including allocation failure) selects ordinary binary search.
+    unsigned next=0;
+    for(uint32_t i=0;i<l->count;i++) {
+        const Entry *e=l->rows+i;
+        if(i && e[-1].key>=e->key) return false;
+        if(l->bounds) while(next<=e->key>>48) l->bounds[next++]=i;
+        PackInfo *p=l->info+e->pack;
+        p->rows++;
+        if(supported(e)) {
+            p->supported++;
+            // File sizes fit off_t. An overflowing end never fits a file.
+            uint64_t end=e->offset+e->bytes;
+            if(end<e->offset) end=UINT64_MAX;
+            if(end>p->end) p->end=end;
+            remember(&probes[e->pack],e);
+        }
+    }
+    if(l->bounds) while(next<=PREFIXES) l->bounds[next++]=l->count;
+    return true;
+}
+// With complete or absent packs no second scan of the snapshot is needed.
+static uint32_t usage_counts(const Library *l,uint32_t usable[PACKS],uint32_t *unsupported) {
+    bool partial[PACKS]={0},rescan=false;
+    *unsupported=0;
+    for(int i=0;i<PACKS;i++) {
+        const PackInfo *p=l->info+i;
+        *unsupported+=p->rows-p->supported;
+        usable[i]=0;
+        if(l->packs[i].fd<0) continue;
+        if(p->end<=l->packs[i].size) usable[i]=p->supported;
+        else partial[i]=rescan=true;
+    }
+    if(rescan) for(uint32_t i=0;i<l->count;i++) {
+        const Entry *e=l->rows+i;
+        if(partial[e->pack] && available(l,e)) usable[e->pack]++;
+    }
+    uint32_t missing=l->count;
+    for(int i=0;i<PACKS;i++) missing-=usable[i];
+    return missing;
+}
 static bool load(Library *l,int dir,PackNotice notice) {
     memset(l,0,sizeof *l);
     l->notice=notice;
@@ -349,11 +406,6 @@ static bool load(Library *l,int dir,PackNotice notice) {
     }
     close(idx);
     Probes probes[PACKS]={0};
-    for(uint32_t i=0;ok && i<l->count;i++) {
-        const Entry *e=l->rows+i;
-        if(i && e[-1].key>=e->key) ok=false;
-        if(supported(e)) remember(&probes[e->pack],e);
-    }
-    if(!ok || !discover(l,dir,probes)) {release(l);return false;}
+    if(!ok || !inspect_index(l,probes) || !discover(l,dir,probes)) {release(l);return false;}
     return true;
 }

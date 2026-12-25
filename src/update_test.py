@@ -76,3 +76,15 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
         error = max(abs(x-y) for x, y in zip(got, ref))
         assert error <= 1, (p, error)
         print(f'ABI fixture {p:03}: mono 0x80, skip=312, 48000 samples, peak error {error} LSB')
+    # Repeat handoff (including PREV x3 and the late donor) on the fast path.
+    # Deliberately unsupported padding fills only a few prefix ranges.
+    pcm = {p: p.read_bytes() for p in Path.cwd().glob('*.s16')}
+    padding = [(i, 0, 0, 0, 0, 0, 0, 0, 3, 0) for i in range(65536)]
+    large = sorted(rows+padding)
+    (game/'voices.idx').write_bytes(struct.pack('<4sII20x', b'MGV1', 1, len(large))+
+                                   b''.join(row.pack(*r) for r in large))
+    log = subprocess.check_output(['./host_test', temp, 'update'], text=True)
+    assert 'MGV continuity: prev_links=1 handoffs=5 ambiguous=2' in log
+    assert 'unavailable=65536 packs=9 detected=9 tv=0 unsupported=65536' in log
+    assert all(p.read_bytes() == data for p, data in pcm.items())
+    print('Large sparse index: identical handoff, PREV and PCM')

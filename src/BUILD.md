@@ -21,6 +21,37 @@ Discovery runs at startup only, in the directory containing the index. It probes
 
 `tv_patch_<digits>.pak` and `.pack` are counted and logged separately by name, never routed to the voice mixer. The ABI test checks the four-file layout including a sparse file named `tv_patch_001.pak` with a deliberately matching voice prefix. This is a namespace isolation and discovery test only, not a TV asset, parser or playback test.
 
+## Performance (0.3.1)
+
+The immutable heap snapshot is still validated in key order. For ≥65,536 rows we build 65,537 `uint32_t` boundaries in the same pass (262,148 bytes). The top 16 bits select a half-open range; binary search still compares the **full** 64-bit ID, including for unavailable rows, PREV/NEXT and the 2048-byte fallback. Small indices and allocation failure use the old search. Pack summaries count all references, supported rows and the maximum supported end, saturating on overflow. Missing and complete packs need no second pass. A short pack triggers exact recounting of its usable rows. No changes to player lifetime, decoder ownership, guarded reads or writes.
+
+### Full getter replay, not game FPS
+
+Linux x86-64 VPS, one pinned vCPU, GCC 15.2 `-O2`, libopus 1.6.1. Same ABI host, 0.3.0 release ELF vs 0.3.1, alternating order across seven pairs. One additional instrumented pair checks counters and is excluded. Test copy retains all 3,305,471 original MGVDub 2.01 keys; original base rows are assigned to absent pack 255, and one test ID is inserted for a real two-stem clip in a substitute base. No complete pack set required. Two getter calls per block. Median elapsed time per run and pooled inclusive p99 per tick, in ms, including host loop, assertions and slot copies, excluding init and file export:
+
+| Players:translated × ticks | 0.3.0 → 0.3.1 | p99 tick | Less time |
+|---|---:|---:|---:|
+| 256:1 × 384, fresh 2048-byte misses | 204.673 → 153.725 | 0.728 → 0.631 | 24.9% |
+| 256:1 × 384, fresh 4096-byte misses + fallback | 437.921 → 331.343 | 1.629 → 1.222 | 24.3% |
+| 256:1 × 384, 4096-byte misses + PREV from tick 2 | 546.811 → 283.641 | 2.267 → 1.115 | 48.1% |
+| 2049:1 × 32, cycling stable IDs beyond capacity | 258.292 → 209.067 | 10.274 → 8.017 | 19.1% |
+
+All 28 pairs favored the new build on these **lookup-heavy stress tests**. Median initialization across those runs: 145.67 → 124.15 ms, warm file cache, not a cold-disk measurement. A separate 16-pair 256:1 × 16 short replay gave median process max RSS 147070 → 147344 KiB including host and output. This does not predict the distribution of sound IDs, RAM or performance on another machine. The 2049 case still evicts; enlarging the player cache would suppress a write on a fixed-cursor revisit.
+
+**Controls:** this is not an Opus speedup. With stable IDs on a small index, nine pairs gave 23.60 → 23.69 ms for one voice × 1200 ticks, 35.37 → 33.84 ms for 256:1 × 192 and 108.38 → 106.77 ms for 256:65 × 96. Under synchronized 256:256 × 96 saturation the median went 415.85 → 444.40 ms, then 435.30 → 419.76 ms over another 16 pairs; pooled p99 was higher in both sets (33.43 → 34.98 and 43.28 → 45.96 ms). Each run includes one expensive simultaneous start in 96 ticks. A longer control with the 2.01 key set plus 256 test clips, 256:256 × 192, ten pairs, gave 791.30 → 810.89 ms (p99 18.17 → 18.35, first tick 65.18 → 62.99 ms). Ranges overlap; no reliable gain for dense translated audio, and small regressions there cannot be excluded.
+
+Reproduce the lookup table and standard controls from `src/` after `make test` with the fixtures above:
+
+```sh
+old=/absolute/path/to/0.3.0/mgv-voice/mgv_voice.so
+idx=/absolute/path/to/2.01/voices.idx  # SHA-256 32e62ffbe07b91bda946c20fff332cdf2e945103c0ce7bbbcb54615a6395009e
+make test-index INDEX="$idx"
+taskset -c 2 python3 lookup_bench.py --index "$idx" --base "$old" --repeat 7
+taskset -c 2 python3 bench.py --base "$old" --repeat 5 --loads 1 256:1 256:65 128 129 256 257
+```
+
+`make test` includes a short replay without the additional 2.01 file, stationary cursor at 2048 and 2049 players, reversed traversal, simulated allocation failure, sparse and malformed indices, exact lookup pointers and missing keys, counts for absent, complete and truncated files, short packet reads, second-channel rollback and repeated late donor and third PREV tests with a large sparse index. The A/B replays compare all output bytes, including untouched slots. Release and ASan/UBSan tests matched all 13 PCM files from 0.3.0. No in-game, physical storage or frame-rate measurements.
+
 ## Performance (0.3.0)
 
 Before optimization, `48bf10d` added opt-in instrumentation and an ABI replay to v0.2.7. Set `MGV_PROFILE=1` **before loading** to get cumulative counts, total and peak monotonic ns in the existing frame/shutdown report. `get` times processing after the original getter and lifetime guard; `hash` includes source reads; `prepare` includes packet reads and Opus; `mix` times arithmetic, not host writes. `pread` counts pack window refills, not physical disk I/O. `pack_bytes` and `host_reads` also include TV when active. The counters overlap, and live snapshots can straddle a block. No per-block log, timer calls off by default. Profile separately from benchmarking.
