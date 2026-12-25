@@ -93,6 +93,7 @@ static void play(unsigned ch,unsigned len,unsigned total,const char *name) {
     assert(!fclose(out));
 }
 static pengvin_utf8_t path(const char *s) {return (pengvin_utf8_t){(const uint8_t*)s,strlen(s)};}
+#include "handoff_test.h"
 int main(int argc,char **argv) {
     assert(argc==2 || (argc==3 && !strcmp(argv[2],"update")));
     void *so=dlopen("./mgv_voice.so",RTLD_NOW|RTLD_LOCAL);
@@ -196,6 +197,7 @@ int main(int argc,char **argv) {
             play(1,2048+id,48000,name);
             for(int j=128;j<256;j++) assert(slots[1][j]==.125f);
         }
+        handoff_test();
     }
     cb.tick(0,1800,.016,true);cb.shutdown(0);
     old=writes;drive(1,35000,201);assert(writes==old);

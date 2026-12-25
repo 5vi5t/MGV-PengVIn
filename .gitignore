@@ -8,6 +8,7 @@
 *.wav
 *.mp3
 *.zip
+/dist/
 *.log
 __pycache__/
 .env*

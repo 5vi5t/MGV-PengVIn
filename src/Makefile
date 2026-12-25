@@ -9,7 +9,7 @@ mgv_voice.so: mgv.c voice.h tv.h tv_pack.h $(SDK)/pengvin_mod.h
 samples: samples.c voice.h
 	$(CC) $(COMMON) -Wno-unused-function -o $@ samples.c $(LDLIBS)
 
-host_test: host_test.c $(SDK)/pengvin_mod.h
+host_test: host_test.c handoff_test.h $(SDK)/pengvin_mod.h
 	$(CC) $(COMMON) -o $@ host_test.c -ldl -lm -pthread
 
 tv_test: tv_test.c $(SDK)/pengvin_mod.h
@@ -24,7 +24,13 @@ index_test: index_test.c voice.h
 radio_test: radio_test.c mgv.c voice.h tv.h tv_pack.h $(SDK)/pengvin_mod.h
 	$(CC) $(COMMON) -o $@ radio_test.c $(LDLIBS)
 
-.PHONY: test test-discovery test-index test-radio
+.PHONY: test test-discovery test-index test-radio test-catalog release
+test-catalog:
+	python3 release.py --metadata-only
+
+release: test
+	python3 release.py $(RELEASE_ARGS)
+
 test-radio: radio_test
 	./radio_test
 
@@ -35,7 +41,7 @@ test-index: index_test
 test-discovery: discovery_test
 	./discovery_test
 
-test: test-radio test-discovery test-index mgv_voice.so samples host_test tv_test
+test: test-catalog test-radio test-discovery test-index mgv_voice.so samples host_test tv_test
 	./samples fixture
 	python3 fixtures.py ./host_test
 	python3 verify.py

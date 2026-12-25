@@ -19,13 +19,14 @@ static bool write_slot(uintptr_t addr,const uint8_t *src,size_t n) {
 // A linear ramp makes the interpolated source position directly observable.
 static void check(unsigned hz,unsigned prev,unsigned cursor,unsigned tick,float frac,
                   double first,unsigned count,unsigned offset) {
-    static Track t;
+    static Stream stream;
+    static Track t={.stream=&stream};
     static const Entry e={.channels=1,.samples=4096};
     Identity id={.data=1,.channels=1};
     t.play=(Playback){.id=id,.cursor=prev,.tick=10,.entry=&e,.frac=frac};
-    t.stream.entry=&e;
-    t.stream.end=e.samples;
-    for(unsigned i=0;i<e.samples;i++) t.stream.pcm[i][0]=i;
+    stream.entry=&e;
+    stream.end=e.samples;
+    for(unsigned i=0;i<e.samples;i++) stream.pcm[i][0]=i;
     for(unsigned j=0;j<256;j++) out[j]=-1;
     uintptr_t slots[2]={(uintptr_t)out,0};
     writes=0;

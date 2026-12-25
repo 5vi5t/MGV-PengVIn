@@ -41,6 +41,8 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
     # Exercise the new pack numbering with a known two-stem test clip.
     index = (root/'voices.idx').read_bytes()
     rows = [(*r[:8], 3 if r[8] == 1 else r[8], 0) for r in row.iter_unpack(index[32:])]
+    # Third PREV key for the host's 1032-byte block, pointing at the real pair.
+    rows.append((0x5148024655d3a492, *next(r[1:] for r in rows if r[8] == 3)))
     (game/'voices.pak').symlink_to(root/'voices.pak')
     (game/'voices_patch_002.pak').symlink_to(root/'voices_patch_002.pak')
     (game/'voices_patch_003.pak').symlink_to(root/'voices_patch_001.pak')
@@ -61,6 +63,11 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
     if run.returncode:
         print(run.stdout)
     run.check_returncode()
+    assert 'ABI handoff: PCM matches' in run.stdout
+    assert 'MGV continuity: prev_links=1 handoffs=4 ambiguous=1' in run.stdout, run.stdout
+    for line in run.stdout.splitlines():
+        if line.startswith('ABI handoff:') or 'prev_links=1' in line:
+            print(line)
     assert 'unavailable=0 packs=9 detected=9 tv=0 unsupported=0' in run.stdout
     for p, ref in expected.items():
         assert f'pack={p} usable=1 file=voices_patch_{p:03}.pak\n' in run.stdout
