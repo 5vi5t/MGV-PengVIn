@@ -33,6 +33,10 @@ def main():
     asset = f'MGV-PengVIn-{version}-linux-x86_64.zip'
     readme = (ROOT / 'README.md').read_bytes()
     require(f'https://github.com/{REPO}/releases/download/v{version}/{asset}'.encode() in readme, 'stale README link')
+    require(b'<title_dir>/mgv_voice/' in readme and b'<pengvin_dir>' in readme,
+            'use neutral path examples in the Installed tab')
+    require(not re.search(rb'\b(?:gta\s*(?:6|vi)?|grand\s+theft\s+auto)\b', readme + manifest, re.I),
+            'remove explicit title names from the packaged README and manifest')
     catalog = ROOT / 'catalog.json'
     entry = dict(id=ID, name=mod['name'], version=version, author='5vi5t', category='Audio',
                  summary='Русская озвучка MGVDub: диалоги и внутриигровое ТВ.',

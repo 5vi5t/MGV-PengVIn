@@ -48,7 +48,7 @@ test-discovery: discovery_test
 	./discovery_test
 
 test-perf: mgv_voice.so host_test
-	python3 bench.py --check --loads 256:65 128 129 256 257
+	python3 bench.py --check --loads 64:1 65:1 256:65 128 129 256 257
 	python3 lookup_bench.py
 
 test: test-catalog test-perf test-cache test-radio test-discovery test-index mgv_voice.so samples host_test tv_test

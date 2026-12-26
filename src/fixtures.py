@@ -88,7 +88,7 @@ if __name__=='__main__':
             result.check_returncode()
             assert 'WavePlayer vt[27] patch refused' in result.stdout
             assert 'pack=0 missing or unmatched; skipping directory' in result.stdout
-            assert 'MGV 0.3.1:' in result.stdout
+            assert 'MGV 0.3.2:' in result.stdout
             assert 'lookups=1 matches=1 mixed_blocks=128 stream_errors=0' in result.stdout
             assert 'TV: missing/invalid' in result.stdout
             assert f'unavailable=0 packs=3 detected={4+remap} tv=1' in result.stdout
