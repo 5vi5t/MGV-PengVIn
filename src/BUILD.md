@@ -21,6 +21,24 @@ Discovery runs at startup only, in the directory containing the index. It probes
 
 `tv_patch_<digits>.pak` and `.pack` are counted and logged separately by name, never routed to the voice mixer. The ABI test checks the four-file layout including a sparse file named `tv_patch_001.pak` with a deliberately matching voice prefix. This is a namespace isolation and discovery test only, not a TV asset, parser or playback test.
 
+## Performance (0.3.3)
+
+Fixes for joint/simultaneous dialogue handoffs, misaligned `NEXT_ID`/`PREV_ID` segment seams (32-sample overlap crossfade), non-48 kHz partial tails, reused `WavePlayer` continuity, long voice/TV seeks, short `tv_reset` and `NaN` clipping safety, plus hot-path reductions: skipping `outputs()` and rate calculation on duplicate getter calls and known unvoiced misses, branchless prefetching `lookup()`, unit-rate `direct_stereo()`, 64 KiB TLS hash scratch, canonical-first startup pack matching and relaxed statistics atomics.
+
+Linux x86-64 (SteamOS Arch container), one pinned CPU (`taskset -c 2`), GCC 16.2.1 `-O2`, same ABI host, release `0.3.2` ELF vs `0.3.3`, alternating order across five pairs, profiling off (with one final instrumented verification pass confirming counters and `host_reads` reduction). Every output float byte matched `0.3.2` identically across all runs:
+
+| Workload | 0.3.2 → 0.3.3 | Less time | `host_reads` |
+|---|---:|---:|---:|
+| `fixed` 2048×2 | 3.569 → 3.098 ms | 13.2% | 59,393 → 34,817 (-41.4%) |
+| `reverse` 2049×2 | 3.638 → 3.092 ms | 15.0% | 59,423 → 34,839 (-41.4%) |
+| `fallback` 256×384 (3.3M keys) | 156.617 → 138.984 ms | 11.3% | 1,474,561 → 1,081,345 (-26.7%) |
+| `moving` 2049×32 (3.3M keys) | 96.303 → 84.260 ms | 12.5% | 983,552 → 721,280 (-26.7%) |
+| `bench` 256:1 × 48 | 5.207 → 4.838 ms | 7.1% | -48.5% |
+| `bench` 256:65 × 48 | 27.270 → 26.387 ms | 3.2% | 175,408 → 90,348 (-48.5%) |
+| `bench` 128 / 129 / 256 × 48 | 46.4 / 46.8 / 93.5 → 45.4 / 45.8 / 92.1 ms | 1.5–2.2% | — |
+
+Verified under Release `-O2` and ASan/UBSan on all unit/ABI suites plus real MGVDub 2.01+ packs (all 9 voice packs, 3,305,471-row index, 124 TV clips, misaligned `NEXT_ID` seams and 4-thread concurrent playback). These are stand and real-pack checks, not live in-game FPS measurements.
+
 ## Performance (0.3.1)
 
 The immutable heap snapshot is still validated in key order. For ≥65,536 rows we build 65,537 `uint32_t` boundaries in the same pass (262,148 bytes). The top 16 bits select a half-open range; binary search still compares the **full** 64-bit ID, including for unavailable rows, PREV/NEXT and the 2048-byte fallback. Small indices and allocation failure use the old search. Pack summaries count all references, supported rows and the maximum supported end, saturating on overflow. Missing and complete packs need no second pass. A short pack triggers exact recounting of its usable rows. No changes to player lifetime, decoder ownership, guarded reads or writes.
