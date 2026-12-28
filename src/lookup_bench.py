@@ -3,6 +3,7 @@ import argparse
 import bisect
 import os
 from pathlib import Path
+import re
 import statistics as stats
 import struct
 import subprocess
@@ -57,19 +58,22 @@ def run(so, d, mode, n, ticks, profile):
         assert pcm[slot+1024:slot+n*1024] == dry*(n-1)
     if repeat_write:
         assert pcm[:1024] == pcm[n*1024:n*1024+1024]
-    counts = [s for s in log.splitlines() if 'MGV1:' in s or 'MGV cache:' in s or
+    counts = [re.sub(r' host_reads=\d+', '', s) for s in log.splitlines()
+              if 'MGV1:' in s or 'MGV cache:' in s or
               'MGV continuity:' in s or 'source_bytes=' in s or 'MGV skips:' in s]
+    reads = [int(m.group(1)) for m in [re.search(r'host_reads=(\d+)', log)] if m]
     if profile:
-        assert 'duplicates=' in log
-    return pcm, counts, t, init
+        assert 'duplicates=' in log and reads
+    return pcm, counts, reads[0] if reads else 0, t, init
 
 
 def measure(d, builds, mode, n, ticks, repeat):
     data = {label: [] for label, _ in builds}
     ref = counters = None
+    host_reads = {}
     for i in range(repeat+1):
         for label, so in (reversed(builds) if i % 2 else builds):
-            pcm, counts, times, init = run(so, d, mode, n, ticks, i == repeat)
+            pcm, counts, reads, times, init = run(so, d, mode, n, ticks, i == repeat)
             if ref is None:
                 ref = pcm
             assert pcm == ref, (mode, n, label)
@@ -77,15 +81,18 @@ def measure(d, builds, mode, n, ticks, repeat):
                 if counters is None:
                     counters = counts
                 assert counters == counts, (counters, counts)
+                host_reads[label] = reads
             else:
                 data[label].append((times, init))
+    if 'base' in host_reads and 'new' in host_reads:
+        assert host_reads['new'] <= host_reads['base'], (mode, n, host_reads)
     for label, runs in data.items():
         totals = [sum(t) for t, _ in runs]
         init = [v for _, v in runs]
         q = stats.quantiles([v for t, _ in runs for v in t], n=100, method='inclusive')
         print(f'{mode} {n}x{ticks} {label}: median_ms={stats.median(totals)/1e6:.3f} '
               f'p95={q[94]/1e6:.3f} p99={q[98]/1e6:.3f} init_ms={stats.median(init)/1e6:.3f} '
-              f'totals_ns={totals} init_ns={init}', flush=True)
+              f'host_reads={host_reads[label]} totals_ns={totals} init_ns={init}', flush=True)
 
 
 def main():

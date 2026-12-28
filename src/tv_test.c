@@ -146,7 +146,13 @@ int main(int argc,char **argv) {
     put(movie+12,1,4);setting(0,1,.25);setting(1,2,1);compare(quad,1024,.25,1);
     put(movie+12,62,4);compare(seek_ref,1024,.25,1);
     put(movie+12,1,4);assert(((Audio)at(snd[0]+0x1a0))((uintptr_t)snd[0],1)==51 && resets==1);
-    compare(quad,1024,.25,1);put(snd[0]+0x84,16,4);send_pcm(0,64,false);
+    compare(quad,1024,.25,1);
+    // Short reset (< 24000 samples / 0.5 s) must still honor tv_reset().
+    assert(((Audio)at(snd[0]+0x1a0))((uintptr_t)snd[0],1)==51 && resets==2);
+    compare(quad,1024,.25,1);
+    // Aux track at gain_en=1.0 leaves audio untouched without rewriting.
+    setting(0,1,1);send_pcm(1,256,false);setting(0,1,.25);
+    put(snd[0]+0x84,16,4);send_pcm(0,64,false);
     shut(1);shut(0);assert(closes==4);
     sound_open(0,48000,2,1,true);compare(quad,256,.25,1);
     cb.tick(0,1800,.016,true);cb.shutdown(0);

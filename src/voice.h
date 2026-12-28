@@ -100,12 +100,20 @@ static const Entry *lookup(const Library *l,uint64_t k) {
         unsigned p=k>>48;
         a=l->bounds[p]; b=l->bounds[p+1];
     }
-    while(a<b) {
-        uint32_t m=a+(b-a)/2;
-        if(l->rows[m].key==k) return &l->rows[m];
-        if(l->rows[m].key<k) a=m+1; else b=m;
+    if(a>=b) return NULL;
+    const Entry *base=l->rows+a;
+    uint32_t len=b-a;
+    while(len>1) {
+        uint32_t half=len>>1;
+        uint32_t rem=len-half;
+        if(rem>4) {
+            __builtin_prefetch(base+(half>>1),0,0);
+            __builtin_prefetch(base+half+(rem>>1),0,0);
+        }
+        base+=base[half].key<=k?half:0;
+        len=rem;
     }
-    return NULL;
+    return base->key==k?base:NULL;
 }
 // MGV non-cryptographic audio block ID. Chunk boundaries must be multiples of 8.
 #define GOLD UINT64_C(0x9e3779b97f4a7c15)
@@ -164,34 +172,36 @@ static bool restart(Stream *s,const Library *l,const Entry *e) {
 static const uint8_t *peek(Stream *s,uint32_t n) {
     uint32_t left=s->entry->bytes-s->pos;
     if(n>left || n>WINDOW) return NULL;
-    if(s->pos+n>s->base+s->valid) {
+    uint32_t avail=s->base+s->valid-s->pos;
+    if(n>avail) {
         // Start small for short-lived voices. Keep the end of a split packet
         // and grow to a full window for sustained playback and distant seeks.
-        uint32_t keep=s->base+s->valid-s->pos;
         uint32_t target=s->pos<4096?4096:WINDOW;
         if(target<n) target=n;
         uint32_t count=left<target?left:target;
-        if(keep) memmove(s->data,s->data+(s->pos-s->base),keep);
+        if(avail) memmove(s->data,s->data+(s->pos-s->base),avail);
+        s->base=s->pos; s->valid=avail;
 #ifdef PROFILE_ADD
         uint64_t start=stamp();
 #endif
-        bool ok=fetch(s->fd,s->data+keep,count-keep,s->entry->offset+s->pos+keep);
+        bool ok=fetch(s->fd,s->data+avail,count-avail,s->entry->offset+s->pos+avail);
 #ifdef PROFILE_ADD
         elapsed(IO,start);
-        if(ok) PROFILE_ADD(pack_bytes,count-keep);
+        if(ok) PROFILE_ADD(pack_bytes,count-avail);
 #endif
         if(!ok) return NULL;
-        s->base=s->pos; s->valid=count;
+        s->valid=count;
     }
     return s->data+(s->pos-s->base);
 }
 // Requested range is in per-channel sample frames AFTER Opus pre-skip.
 // Keep 120 ms of decoder warm-up on a distant seek; never decode from zero each tick.
 static bool prepare(Stream *s,const Library *l,const Entry *e,uint32_t first,uint32_t last) {
-    if(last<first || last>=e->samples || last-first>1024 || last>UINT32_MAX-65536-MAX_FRAME) return false;
+    if(last<first || last>=e->samples || last-first>2048 || last>UINT32_MAX-65536-MAX_FRAME) return false;
     first+=e->skip; last+=e->skip;
     if((s->entry!=e || first<s->begin || (s->end>first && s->end-first>RING)) && !restart(s,l,e)) return false;
-    unsigned budget=16384;
+    uint32_t budget=e->bytes/3+1;
+    bool skipped=false;
     while(s->end<=last) {
         const uint8_t *p=peek(s,2);
         if(!p || !budget--) goto bad;
@@ -201,7 +211,11 @@ static bool prepare(Stream *s,const Library *l,const Entry *e,uint32_t first,uin
         int frames=opus_packet_get_nb_samples(p,len,48000);
         if(frames<=0 || frames>MAX_FRAME) goto bad;
         if(first>s->end+(unsigned)frames+MAX_FRAME) {
-            s->end+=frames; s->begin=s->end; continue;
+            s->end+=frames; s->begin=s->end; skipped=true; continue;
+        }
+        if(skipped) {
+            if(!init_decoder(s,e)) goto bad;
+            skipped=false;
         }
 #ifdef PROFILE_ADD
         uint64_t start=stamp();
@@ -283,11 +297,14 @@ static bool tv_name(const char *name) {
     size_t n=strspn(digits,"0123456789");
     return n && digits[n]=='.' && digits+n==strrchr(name,'.');
 }
-static bool standard_name(const char *name,unsigned id) {
-    char expected[32];
-    if(!id) return !strcasecmp(name,"voices.pak");
-    snprintf(expected,sizeof expected,"voices_patch_%03u.pak",id);
-    return !strcasecmp(name,expected);
+static int canonical_id(const char *name) {
+    if(!strcasecmp(name,"voices.pak")) return 0;
+    if(strncasecmp(name,"voices_patch_",13)) return -1;
+    const char *d=name+13;
+    if(d[0]<'0' || d[0]>'9' || d[1]<'0' || d[1]>'9' || d[2]<'0' || d[2]>'9' ||
+       strcasecmp(d+3,".pak")) return -1;
+    unsigned id=(unsigned)(d[0]-'0')*100u+(unsigned)(d[1]-'0')*10u+(unsigned)(d[2]-'0');
+    return id && id<PACKS?(int)id:-1;
 }
 static bool same_file(int a,int b) {
     struct stat x,y;
@@ -305,9 +322,11 @@ static void consider(Library *l,const Probes probes[PACKS],Stream *s,int dir,con
     }
     int id=-1;
     bool canonical=false;
-    for(int i=0;i<PACKS;i++) {
-        if(!probes[i].clip[0] || !matches(s,&probes[i],fd,size)) continue;
-        if(standard_name(name,i)) {id=i;canonical=true;break;}
+    int hint=canonical_id(name);
+    if(hint>=0 && probes[hint].clip[0] && matches(s,&probes[hint],fd,size)) {
+        id=hint; canonical=true;
+    } else for(int i=0;i<PACKS;i++) {
+        if(i==hint || !probes[i].clip[0] || !matches(s,&probes[i],fd,size)) continue;
         id=id==-1?i:-2; // multiple IDs: never assign by directory order
     }
     if(id<0) {

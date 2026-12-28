@@ -67,8 +67,11 @@ typedef struct {
     uint32_t at,left;
     int16_t block[TV_BLOCK][2];
 } TvDecoder;
-static bool tv_seek(TvDecoder *d,const TvClip *c,uint32_t target) {
+static bool tv_reset_decoder(Stream *s) {
     static const uint8_t map[]={0,1,2,3};
+    return opus_multistream_decoder_init(s->opus,TV_HZ,4,2,2,map)==0;
+}
+static bool tv_seek(TvDecoder *d,const TvClip *c,uint32_t target) {
     const Entry *e=&c->audio;
     Stream *s=&d->s;
     s->entry=NULL;
@@ -80,7 +83,7 @@ static bool tv_seek(TvDecoder *d,const TvClip *c,uint32_t target) {
         if(!fetch(c->fd,&offset,4,(uint64_t)c->table+4*sec) || offset>e->bytes-3) return false;
     }
     if(!s->opus && !allocate_stream(s)) return false;
-    if(opus_multistream_decoder_init(s->opus,TV_HZ,4,2,2,map)) return false;
+    if(!tv_reset_decoder(s)) return false;
     s->entry=e; s->fd=c->fd; s->pos=offset; s->base=offset; s->valid=0;
     d->at=d->left=0;
     s->begin=sec*TV_HZ;
@@ -88,29 +91,47 @@ static bool tv_seek(TvDecoder *d,const TvClip *c,uint32_t target) {
     s->end=sec?0:e->skip;
     return true;
 }
-static bool tv_packet(TvDecoder *d) {
+static bool tv_packet(TvDecoder *d,uint32_t pos,bool *skipped) {
     Stream *s=&d->s;
     const uint8_t *p=peek(s,2);
     if(!p) return false;
     unsigned len=p[0]+256u*p[1]; s->pos+=2;
     if(!len || len>16382 || !(p=peek(s,len))) return false;
     s->pos+=len;
+    if(s->begin<pos) {
+        int frames=opus_packet_get_nb_samples(p,len,TV_HZ);
+        if(frames<=0 || frames>MAX_FRAME) return false;
+        unsigned drop=s->end<(unsigned)frames?s->end:(unsigned)frames;
+        unsigned audible=(unsigned)frames-drop;
+        if(pos>s->begin && pos-s->begin>audible+MAX_FRAME) {
+            s->end-=drop; s->begin+=audible; *skipped=true;
+            return true;
+        }
+    }
+    if(*skipped) {
+        if(!tv_reset_decoder(s)) return false;
+        *skipped=false;
+    }
     int got=opus_multistream_decode(s->opus,p,len,s->temp,MAX_FRAME,0);
     if(got<=0) return false;
     unsigned drop=s->end<(unsigned)got?s->end:(unsigned)got;
     s->end-=drop; d->at=drop; d->left=got-drop;
     return true;
 }
-static int16_t tv_clip(float x) {return x>32767?32767:x< -32768?-32768:(int16_t)x;}
+static int16_t tv_clip(float x) {return x>32767?32767:x< -32768?-32768:(x==x?(int16_t)x:0);}
 // Caller commits the scratch block only if the entire requested range decoded.
 static bool tv_render(TvDecoder *d,const TvClip *c,uint32_t pos,unsigned frames,float en,float ru) {
     Stream *s=&d->s;
     if(!frames || frames>TV_BLOCK || pos>=c->audio.samples || frames>c->audio.samples-pos) return false;
-    if((s->entry!=&c->audio || s->begin!=pos) && !tv_seek(d,c,pos)) return false;
-    unsigned done=0, budget=2048;
+    bool reuse=s->entry==&c->audio && pos>=s->begin &&
+        (!c->seconds || pos/TV_HZ==s->begin/TV_HZ || pos-s->begin<=TV_HZ);
+    if(!reuse && !tv_seek(d,c,pos)) return false;
+    unsigned done=0;
+    uint32_t budget=c->audio.bytes/3+1;
+    bool skipped=false;
     while(done<frames) {
         if(!d->left) {
-            if(!budget-- || !tv_packet(d)) {s->entry=NULL;return false;}
+            if(!budget-- || !tv_packet(d,pos,&skipped)) {s->entry=NULL;return false;}
             continue;
         }
         unsigned n=d->left;
@@ -118,9 +139,10 @@ static bool tv_render(TvDecoder *d,const TvClip *c,uint32_t pos,unsigned frames,
             if(n>pos-s->begin) n=pos-s->begin;
         } else {
             if(n>frames-done) n=frames-done;
+            float bg_k=1.f-en;
             for(unsigned i=0;i<n;i++) {
                 int16_t *src=&s->temp[4*(d->at+i)], *out=d->block[done+i];
-                for(int ch=0;ch<2;ch++) out[ch]=tv_clip(out[ch]*en+src[ch]*(1-en)+src[ch+2]*ru);
+                for(int ch=0;ch<2;ch++) out[ch]=tv_clip(out[ch]*en+src[ch]*bg_k+src[ch+2]*ru);
             }
             done+=n;
         }

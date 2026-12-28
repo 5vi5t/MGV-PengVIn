@@ -85,7 +85,7 @@ static bool tv_time(TvSlot *t) {
         uint64_t target=frame>1?(uint64_t)(frame-1)*TV_HZ:0;
         if(target>UINT64_MAX/div) return false;
         target=target*div/rate;
-        if(!t->frame || target>t->cursor+24000 || target+24000<t->cursor) t->cursor=target;
+        if(!t->frame || t->resync || target>t->cursor+24000 || target+24000<t->cursor) t->cursor=target;
         t->resync=false;
     }
     t->frame=frame?frame:1;
@@ -113,16 +113,22 @@ static void tv_mix(TvSlot *t,uint32_t bytes) {
        base>(uintptr_t)INTPTR_MAX-16ull*stride) {failed++;return;}
     uintptr_t at=base+idx*stride;
     TvDecoder *d=main->decoder;
-    float en=atomic_load(&gain_en),ru=atomic_load(&gain_ru);
-    if(!read_at(at,d->block,n*4)) {failed++;return;}
-    if(t->primary) {
-        if(!tv_render(d,t->clip,(uint32_t)pos,n,en,ru)) {failed++;return;}
+    float en=atomic_load_explicit(&gain_en,memory_order_relaxed),
+          ru=atomic_load_explicit(&gain_ru,memory_order_relaxed);
+    if(!t->primary && en==1) return;
+    if(!t->primary && en==0) {
+        memset(d->block,0,n*4);
     } else {
-        if(en==1) return;
-        for(unsigned i=0;i<n;i++) for(int j=0;j<2;j++) d->block[i][j]=tv_clip(d->block[i][j]*en);
+        if(!read_at(at,d->block,n*4)) {atomic_fetch_add_explicit(&failed,1,memory_order_relaxed);return;}
+        if(t->primary) {
+            if(!tv_render(d,t->clip,(uint32_t)pos,n,en,ru)) {atomic_fetch_add_explicit(&failed,1,memory_order_relaxed);return;}
+        } else {
+            for(unsigned i=0;i<n;i++) for(int j=0;j<2;j++) d->block[i][j]=tv_clip(d->block[i][j]*en);
+        }
     }
-    if(!host->memory.write(at,(const uint8_t*)d->block,n*4)) {failed++;return;}
-    if(t->primary) {t->mixed=true; blocks++;} else aux_blocks++;
+    if(!host->memory.write(at,(const uint8_t*)d->block,n*4)) {atomic_fetch_add_explicit(&failed,1,memory_order_relaxed);return;}
+    if(t->primary) {t->mixed=true; atomic_fetch_add_explicit(&blocks,1,memory_order_relaxed);}
+    else atomic_fetch_add_explicit(&aux_blocks,1,memory_order_relaxed);
 }
 static int WIN tv_unlock(uintptr_t sound,uint32_t len) {
     pthread_mutex_lock(&tv_lock);
